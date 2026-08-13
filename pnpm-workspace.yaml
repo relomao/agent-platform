@@ -1,0 +1,12 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+pnpm:
+  # pnpm 11.20: 按 scoped 全名匹配（含版本），否则构建脚本被忽略
+  onlyBuiltDependencies:
+    - "esbuild@0.28.2"
+    - "@prisma/client"
+    - "prisma"
+    - "@prisma/engines"
+    - "@nestjs/core"

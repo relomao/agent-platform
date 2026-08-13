@@ -1,0 +1,267 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============ 鉴权 / 多租户 ============
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String
+  passwordHash String
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  memberships  Membership[]
+}
+
+model Organization {
+  id         String       @id @default(cuid())
+  name       String
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+  workspaces Workspace[]
+  memberships Membership[]
+}
+
+model Workspace {
+  id            String          @id @default(cuid())
+  organizationId String
+  organization  Organization    @relation(fields: [organizationId], references: [id])
+  name          String
+  // 当前激活的模型配置集名称（对应 ProviderConfig.name）。
+  // 运行时解析优先级：Agent.providerConfigName > Workspace.activeProviderConfigName > "default"
+  activeProviderConfigName String @default("default")
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  memberships   Membership[]
+  providerConfigs ProviderConfig[]
+  agents        Agent[]
+  agentRuns     AgentRun[]
+  messages      Message[]
+  knowledgeBases KnowledgeBase[]
+  billingConfigs BillingConfig[]
+  approvalPolicies ApprovalPolicy[]
+  notificationConfigs NotificationConfig[]
+}
+
+model Membership {
+  id             String   @id @default(cuid())
+  organizationId String
+  workspaceId    String
+  userId         String
+  role           String   @default("Developer") // Owner/Admin/Developer/Operator/Viewer/Auditor
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  user           User     @relation(fields: [userId], references: [id])
+  workspace      Workspace @relation(fields: [workspaceId], references: [id])
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  @@unique([userId, workspaceId])
+}
+
+// ============ 模型 Provider 配置（页面优先，.env 回退） ============
+model ProviderConfig {
+  id            String   @id @default(cuid())
+  workspaceId   String
+  workspace     Workspace @relation(fields: [workspaceId], references: [id])
+  name          String
+  provider      String // openai/deepseek/anthropic/qwen/azure/custom
+  baseUrl       String?
+  apiKeyEnc     String?  // AES-256-GCM 加密后的密钥，绝不存明文
+  model         String?
+  organizationId String?
+  temperature   Float    @default(0.7)
+  maxTokens     Int      @default(4096)
+  enabled       Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([workspaceId, name])
+}
+
+// ============ Agent / Run / Trace ============
+model Agent {
+  id           String   @id @default(cuid())
+  workspaceId  String
+  workspace    Workspace @relation(fields: [workspaceId], references: [id])
+  name         String
+  description  String?
+  systemPrompt String
+  // 该专家可使用的工具名列表（对应后端 TOOL_DEFINITIONS 中的 function.name）
+  tools        String[] @default([])
+  model        String?
+  temperature  Float    @default(0.7)
+  // 列表展示顺序，越小越靠前
+  order        Int      @default(0)
+  // 是否纳入 Supervisor 调度；关闭后不会被路由，也不会出现在派单枚举里
+  isActive     Boolean  @default(true)
+  // 前端卡片主题色（可选，tailwind 颜色名）
+  color        String?
+  // 绑定的模型配置集名称（对应 ProviderConfig.name）。
+  // null = 跟随工作空间激活集；用于「便宜模型跑翻译、强模型跑分析」这类多用途场景
+  providerConfigName String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([workspaceId, isActive])
+}
+
+model AgentRun {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+  sessionId   String
+  status      String    @default("PENDING") // PENDING/RUNNING/WAITING_HUMAN/COMPLETED/FAILED/CANCELLED
+  model       String?
+  totalTokens Int       @default(0)
+  totalCost   Float     @default(0)
+  startedAt   DateTime? @default(now())
+  finishedAt  DateTime?
+  errorMessage String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  steps       RunStep[]
+  messages    Message[]
+  job         RunJob?
+}
+
+model RunStep {
+  id           String   @id @default(cuid())
+  runId        String
+  run          AgentRun @relation(fields: [runId], references: [id])
+  nodeId       String?
+  nodeName     String?
+  agentName    String?
+  type         String?
+  input        Json?
+  output       Json?
+  status       String   @default("PENDING")
+  error        String?
+  tokenInput   Int      @default(0)
+  tokenOutput  Int      @default(0)
+  cost         Float    @default(0)
+  startedAt    DateTime @default(now())
+  finishedAt   DateTime @updatedAt
+}
+
+model Message {
+  id          String   @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+  sessionId   String
+  runId       String?
+  run         AgentRun? @relation(fields: [runId], references: [id])
+  role        String // user/assistant/system
+  content     String
+  createdAt   DateTime @default(now())
+}
+
+// ============ 工作空间设置（成本 / 审批 / 通知） ============
+model BillingConfig {
+  id             String   @id @default(cuid())
+  workspaceId    String   @unique
+  workspace      Workspace @relation(fields: [workspaceId], references: [id])
+  monthlyLimit   Float    @default(0) // 月度预算上限（0 = 不限制）
+  currency       String   @default("CNY")
+  perRunTokenCap Int      @default(0) // 单次运行 token 上限（0 = 不限制）
+  alertThreshold Float    @default(0.8) // 用量达到月度上限的比例时告警（0-1）
+  hardLimit      Boolean  @default(false) // 超额是否硬阻断新运行
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model ApprovalPolicy {
+  id              String   @id @default(cuid())
+  workspaceId     String   @unique
+  workspace       Workspace @relation(fields: [workspaceId], references: [id])
+  mode            String   @default("auto") // auto / required / manual
+  costThreshold   Float    @default(0) // 预估成本超过该值需审批（0 = 全部需审批）
+  autoApproveBelow Float  @default(0) // 预估成本低于该值自动通过
+  approvers       Json?    // 审批人邮箱列表 ["a@x.com","b@x.com"]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model NotificationConfig {
+  id                String   @id @default(cuid())
+  workspaceId       String   @unique
+  workspace         Workspace @relation(fields: [workspaceId], references: [id])
+  emailEnabled      Boolean  @default(false)
+  emailAddress      String?
+  // SMTP 发信配置（真实邮件发送所需；未配置时邮件渠道仅记录日志）
+  smtpHost          String?
+  smtpPort          Int      @default(465)
+  smtpUser          String?
+  smtpPass          String?
+  smtpSecure        Boolean  @default(true) // true=SSL/465，false=STARTTLS/587
+  fromAddress       String?
+  webhookEnabled    Boolean  @default(false)
+  webhookUrl        String?
+  onRunComplete     Boolean  @default(true)
+  onRunFailed       Boolean  @default(true)
+  onApprovalRequested Boolean @default(true)
+  onRunLimited      Boolean  @default(true) // 运行触发单次 token 上限（LIMITED）时通知
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
+
+// ============ 知识库 (RAG) ============
+model KnowledgeBase {
+  id           String            @id @default(cuid())
+  workspaceId  String
+  workspace    Workspace         @relation(fields: [workspaceId], references: [id])
+  name         String
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+  documents    KnowledgeDocument[]
+}
+
+model KnowledgeDocument {
+  id             String        @id @default(cuid())
+  knowledgeBaseId String
+  knowledgeBase  KnowledgeBase @relation(fields: [knowledgeBaseId], references: [id])
+  title          String
+  status         String        @default("PENDING") // PENDING/PARSING/INDEXED/FAILED
+  chunkCount     Int           @default(0)
+  embedding       Json?        // MVP: Float[]；生产改为 pgvector
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+}
+
+// ============ 生产化：任务队列 + 事件日志（API 入队 / 独立 Worker 执行 / SSE 读事件） ============
+// 零基建队列：用 Postgres + FOR UPDATE SKIP LOCKED 轮询派发，无需引入 Redis。
+model RunJob {
+  id          String   @id @default(cuid())
+  runId       String   @unique // 一个运行对应一个 Job
+  workspaceId String
+  status      String   @default("PENDING") // PENDING/CLAIMED/COMPLETED/FAILED
+  attempts    Int      @default(0)
+  maxAttempts Int      @default(3)
+  lockedAt    DateTime? // 领取时间，超时（如 10 分钟）未终态则重新可被认领，实现崩溃恢复
+  lockedBy    String? // worker 实例标识
+  lastError   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  run         AgentRun? @relation(fields: [runId], references: [id])
+
+  @@index([status, lockedAt])
+}
+
+// append-only 运行事件日志：worker 每产生一个 AgentStreamEvent 都落这里，
+// SSE 端通过 replay + tail 读取，从而把「执行」与「推送」彻底解耦，且支持断线重连/历史回放。
+model RunEvent {
+  id        String   @id @default(cuid())
+  runId     String
+  seq       Int // 同 run 内自增序号，保证事件顺序
+  type      String // AgentStreamEvent.type
+  payload   Json // 事件完整内容
+  createdAt DateTime @default(now())
+
+  @@unique([runId, seq])
+  @@index([runId, seq])
+}

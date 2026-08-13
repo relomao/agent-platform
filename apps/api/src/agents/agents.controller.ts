@@ -1,0 +1,38 @@
+import { Body, Controller, Delete, Get, Param, Post, Put, UseGuards } from "@nestjs/common";
+import { AgentsService } from "./agents.service";
+import { SaveAgentDto } from "./agents.dto";
+import { JwtAuthGuard } from "../common/guards/jwt-auth.guard";
+import { WorkspaceAccessGuard } from "../common/guards/workspace-access.guard";
+
+@Controller("workspaces/:workspaceId/agents")
+@UseGuards(JwtAuthGuard, WorkspaceAccessGuard)
+export class AgentsController {
+  constructor(private readonly svc: AgentsService) {}
+
+  /** 列出工作空间全部专家（含未启用），按 order 升序 */
+  @Get()
+  list(@Param("workspaceId") workspaceId: string) {
+    return this.svc.list(workspaceId);
+  }
+
+  /** 可用工具注册表（由后端代码定义），供编排页勾选绑定 */
+  @Get("tool-registry")
+  toolRegistry() {
+    return this.svc.getToolRegistry();
+  }
+
+  @Post()
+  create(@Param("workspaceId") workspaceId: string, @Body() dto: SaveAgentDto) {
+    return this.svc.create(workspaceId, dto);
+  }
+
+  @Put(":id")
+  update(@Param("workspaceId") workspaceId: string, @Param("id") id: string, @Body() dto: SaveAgentDto) {
+    return this.svc.update(workspaceId, id, dto);
+  }
+
+  @Delete(":id")
+  remove(@Param("workspaceId") workspaceId: string, @Param("id") id: string) {
+    return this.svc.remove(workspaceId, id);
+  }
+}

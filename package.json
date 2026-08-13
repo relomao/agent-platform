@@ -1,0 +1,32 @@
+{
+  "name": "agent-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "企业级多 Agent 编排平台 (NestJS + LangGraph.js + React)",
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "lint": "turbo run lint",
+    "db:generate": "pnpm --filter @agent-platform/api db:generate",
+    "db:migrate": "pnpm --filter @agent-platform/api db:migrate",
+    "db:studio": "pnpm --filter @agent-platform/api db:studio",
+    "up": "docker compose up -d",
+    "down": "docker compose down"
+  },
+  "devDependencies": {
+    "@types/nodemailer": "^8.0.1",
+    "prettier": "^3.3.0",
+    "turbo": "^2.1.0",
+    "typescript": "^5.5.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "packageManager": "pnpm@11.20.0",
+  "dependencies": {
+    "@langchain/core": "^0.3.80",
+    "@langchain/langgraph": "^0.2.74",
+    "nodemailer": "^9.0.5"
+  }
+}
