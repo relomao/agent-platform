@@ -21,6 +21,12 @@ export class AgentsController {
     return this.svc.getToolRegistry();
   }
 
+  /** 单个专家详情（前端编辑页加载用） */
+  @Get(":id")
+  findOne(@Param("workspaceId") workspaceId: string, @Param("id") id: string) {
+    return this.svc.findOne(workspaceId, id);
+  }
+
   @Post()
   create(@Param("workspaceId") workspaceId: string, @Body() dto: SaveAgentDto) {
     return this.svc.create(workspaceId, dto);

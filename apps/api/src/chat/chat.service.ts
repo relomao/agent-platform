@@ -6,6 +6,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { SettingsService } from "../settings/settings.service";
 import { NotifierService } from "../settings/notifier.service";
 import { CreateRunDto } from "./chat.dto";
+import { shouldRequireApproval } from "./approval";
 import { ApiException } from "@agent-platform/core";
 import { JobQueueService } from "../worker/job-queue.service";
 import { RunEventService } from "../worker/run-event.service";
@@ -57,7 +58,7 @@ export class ChatService {
     // 审批拦截：需审批则置 WAITING_HUMAN 且【不入队】；通过后再由 approve 入队
     const approval = await this.settings.getApproval(workspaceId);
     const estCost = this.estimateInputCost(dto.message, []);
-    const { needsApproval } = this.shouldRequireApproval(approval, estCost);
+    const { needsApproval } = shouldRequireApproval(approval, estCost);
     if (needsApproval) {
       await this.prisma.agentRun.update({ where: { id: run.id }, data: { status: "WAITING_HUMAN" } });
       // 进入待审批：通知运营（审批通过后再由 decideApproval 入队）
@@ -296,7 +297,17 @@ export class ChatService {
         if (!approvalEmitted) {
           // 通知前端需要审批（审批策略已在 createRun 阶段判定）
           // 通过 SSE 直接发一次审批请求事件，由前端弹出审批 UI
-          this.runEvent.append(runId, { type: "human.approval_required", runId, reason: "该运行需要人工审批后执行" }).catch(() => {});
+          // #21 扩展：带上审批角色 / 动作摘要 / 策略，供前端展示
+          this.runEvent
+            .append(runId, {
+              type: "human.approval_required",
+              runId,
+              reason: "该运行需要人工审批后执行",
+              approvers: ["admin", "owner"],
+              actionSummary: "运行需人工审批后执行（含模型调用与工具执行）",
+              policy: "审批策略命中",
+            })
+            .catch(() => {});
           approvalEmitted = true;
         }
         await new Promise((res) => setTimeout(res, 1000));
@@ -316,30 +327,5 @@ export class ChatService {
     const inputText = userMessage + "\n" + history.map((m) => m.content).join("\n");
     const inputTokens = Math.ceil(inputText.length / 4);
     return Number(((inputTokens / 1000) * 0.01).toFixed(4));
-  }
-
-  /** 根据审批策略 + 预估成本判断是否需人工审批 */
-  private shouldRequireApproval(
-    approval: { mode: string; costThreshold: number; autoApproveBelow: number },
-    estCost: number,
-  ): { needsApproval: boolean; reason: string } {
-    if (approval.mode === "required") {
-      return { needsApproval: true, reason: "审批策略要求所有运行人工审批后执行" };
-    }
-    if (approval.mode === "auto") {
-      // 低于自动通过阈值：直接放行（不触发审批）
-      if (approval.autoApproveBelow > 0 && estCost <= approval.autoApproveBelow) {
-        return { needsApproval: false, reason: "" };
-      }
-      // 超过成本阈值：需人工审批
-      if (approval.costThreshold > 0 && estCost > approval.costThreshold) {
-        return {
-          needsApproval: true,
-          reason: `预估成本约 ${estCost.toFixed(4)} 超过阈值 ${approval.costThreshold}，需人工审批后执行`,
-        };
-      }
-    }
-    // manual 模式或上述均不命中：自动放行
-    return { needsApproval: false, reason: "" };
   }
 }

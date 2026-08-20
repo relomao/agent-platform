@@ -158,6 +158,12 @@ export class AgentsService {
     });
   }
 
+  /** 单个专家详情（含跨空间归属校验） */
+  async findOne(workspaceId: string, id: string) {
+    await this.assertOwned(workspaceId, id);
+    return this.prisma.agent.findUnique({ where: { id } });
+  }
+
   /** 删除专家 */
   async remove(workspaceId: string, id: string) {
     await this.assertOwned(workspaceId, id);

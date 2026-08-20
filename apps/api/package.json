@@ -8,6 +8,8 @@
     "start": "node dist/main.js",
     "worker": "node dist/worker/main.worker.js",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "test:regression": "node test/regression.mjs",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
@@ -47,6 +49,7 @@
     "@types/passport-jwt": "^4.0.1",
     "prisma": "^5.20.0",
     "ts-node": "^10.9.2",
-    "typescript": "^5.5.0"
+    "typescript": "^5.5.0",
+    "vitest": "^4.1.10"
   }
 }
