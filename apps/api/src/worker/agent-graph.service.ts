@@ -6,9 +6,30 @@ import { AgentsService, type RuntimeAgent } from "../agents/agents.service";
 import { SettingsService } from "../settings/settings.service";
 import { RunEventService } from "./run-event.service";
 import { ProviderConfigService } from "../provider-config/provider-config.service";
-import { TOOL_DEFINITIONS, executeTool } from "../chat/tools";
+import {
+  TOOL_DEFINITIONS,
+  executeToolWithTimeout,
+  validateToolArgs,
+  isHighRiskTool,
+  resolveAgentTools,
+  TOOL_DEFAULT_TIMEOUT_MS,
+  type ToolExecOutcome,
+} from "../chat/tools";
+import { createChatAdapter, parseToolArgs, type NormalizedToolCall } from "./llm";
+import { compressHistory } from "./compress";
 
 const MAX_TOOL_ROUNDS = 6;
+/** #31 工具并发执行上限（单轮工具调用的最大并发数） */
+const TOOL_CONCURRENCY = 5;
+/** #19 工具执行默认超时（与 LLM 60s 超时分立） */
+const TOOL_TIMEOUT_MS = TOOL_DEFAULT_TIMEOUT_MS;
+/** #23 触发历史压缩的阈值（估算 token 占上限比例） */
+const COMPRESS_TOKEN_RATIO = 0.7;
+
+interface AgentUsage {
+  promptTokens: number;
+  completionTokens: number;
+}
 
 /**
  * 基于 LangGraph 的 Agent 执行图（生产化执行核心）。
@@ -18,10 +39,11 @@ const MAX_TOOL_ROUNDS = 6;
  *                  └─(无 Provider)→ mockAgent ─→ finalize → END
  *
  * 每个节点产生的 AgentStreamEvent 都通过 RunEventService 落库（append-only 事件日志），
- * 与「推送」彻底解耦；SSE 端 replay + tail 即可拿到实时流。图在节点边界做 checkpoint，
- * 崩溃可在进程内从最近节点续跑（跨进程持久化 checkpoint 后续可换 PostgresSaver）。
+ * 与「推送」彻底解耦；SSE 端 replay + tail 即可拿到实时流。
  *
  * 复用 ./tools 的 executeTool / TOOL_DEFINITIONS；本地路由、LLM 流式、mock 逻辑迁移自原 RunnerService。
+ * 本文件整合了第 3 批里程碑能力：#19 工具超时/重试、#20 失败行动卡、#21 工具审批、#22 参数校验、
+ * #23 历史压缩、#24 跨厂商 provider 归一、#25 成本按 agent 归因、#31 多工具真并发。
  */
 @Injectable()
 export class AgentGraphService {
@@ -54,12 +76,58 @@ export class AgentGraphService {
     tools: Annotation<string[]>(),
     budget: Annotation<{ cap: number; used: number }>(),
     baseEstimate: Annotation<number>(),
+    // #25 按 agent 维度的用量归因（prompt/completion token 累计）
+    usageByAgent: Annotation<Record<string, AgentUsage>>(),
     answer: Annotation<string>(),
     limited: Annotation<boolean>(),
     failed: Annotation<boolean>(),
     useMock: Annotation<boolean>(),
     done: Annotation<boolean>(),
   });
+
+  // ---------- 用量归因辅助（#25） ----------
+  private addUsage(
+    agentName: string,
+    tokens: number,
+    usageByAgent: Record<string, AgentUsage>,
+    budget: { cap: number; used: number },
+  ): void {
+    budget.used += tokens;
+    const u = (usageByAgent[agentName] = usageByAgent[agentName] || { promptTokens: 0, completionTokens: 0 });
+    u.completionTokens += tokens;
+  }
+
+  // ---------- 失败行动卡辅助（#20） ----------
+  private async emitGuidance(
+    runId: string,
+    opts: {
+      suggestions?: string[];
+      actions?: Array<"retry" | "degrade_model" | "handoff_human" | "resume">;
+      canHandoff?: boolean;
+    } = {},
+  ): Promise<void> {
+    await this.emit(runId, {
+      type: "run.guidance",
+      runId,
+      suggestions: opts.suggestions ?? ["可重试运行，或转人工接管"],
+      canHandoff: opts.canHandoff ?? true,
+      notifyOnRecovery: true,
+      actions: opts.actions ?? ["retry", "handoff_human"],
+    });
+  }
+
+  /** 失败并附带行动卡：更新终态 + emit run.guidance + run.failed（供前端渲染失败行动卡，#20） */
+  private async failRun(
+    runId: string,
+    error: string,
+    opts: { suggestions?: string[]; actions?: Array<"retry" | "degrade_model" | "handoff_human" | "resume"> } = {},
+  ): Promise<void> {
+    await this.emitGuidance(runId, opts);
+    await this.prisma.agentRun
+      .update({ where: { id: runId }, data: { status: "FAILED", errorMessage: error, finishedAt: new Date() } })
+      .catch(() => {});
+    await this.emit(runId, { type: "run.failed", runId, error });
+  }
 
   // ---------- 节点：本地意图路由（即时派单，省一次 LLM 调度往返） ----------
   private async routeNode(state: any): Promise<any> {
@@ -69,10 +137,8 @@ export class AgentGraphService {
       await this.prisma.agentRun
         .update({ where: { id: runId }, data: { status: "FAILED", finishedAt: new Date(), errorMessage: "无可用专家" } })
         .catch(() => {});
-      await this.emit(runId, {
-        type: "run.failed",
-        runId,
-        error: "当前工作空间没有任何可用专家，请到「Agent 编排」设置页添加",
+      await this.failRun(runId, "当前工作空间没有任何可用专家，请到「Agent 编排」设置页添加", {
+        actions: ["handoff_human"],
       });
       return { failed: true, useMock: false, limited: false, done: true };
     }
@@ -80,18 +146,24 @@ export class AgentGraphService {
     const agent = agentList.find((a) => a.id === route.agentId) ?? agentList[0];
 
     // 派单确定后才解析模型配置：Agent 绑定集 > 工作空间激活集 > default 集 > .env
-    // 这样同一工作空间内不同专家可以跑在不同 Provider/模型上（如翻译走便宜模型、分析走强模型）
     const resolved = await this.provider.resolve(workspaceId, agent.providerConfigName);
 
     const billing = await this.settings.getBilling(workspaceId);
     const tokenCap = Number(billing.perRunTokenCap) || 0;
-    const historyText = history.map((m: { role: string; content: string }) => m.content).join("\n");
+
+    // #23 长会话摘要压缩：估算接近上限时，把较早轮次压成一条摘要消息（保持最近约束）
+    const compressedHistory = compressHistory(history, { keepRecentTurns: 2 });
+    const historyText = compressedHistory.map((m) => m.content).join("\n");
     const baseEstimate = this.estimateTokens(agent.systemPrompt + historyText + userMessage);
+
+    const usageByAgent: Record<string, AgentUsage> = {
+      [agent.name]: { promptTokens: baseEstimate, completionTokens: 0 },
+    };
     const budget = { cap: tokenCap, used: baseEstimate };
 
     const messages: Array<{ role: string; content: any }> = [
       { role: "system", content: agent.systemPrompt },
-      ...history.map((m: { role: string; content: string }) => ({ role: m.role, content: m.content })),
+      ...compressedHistory.map((m) => ({ role: m.role, content: m.content })),
       { role: "user", content: userMessage },
     ];
 
@@ -108,13 +180,13 @@ export class AgentGraphService {
 
     // 输入即逼近上限：直接拦截，避免白白发起 LLM 调用
     if (budget.cap > 0 && budget.used > budget.cap) {
-      await this.failLimited(runId, budget);
+      await this.failLimited(runId, budget, agent.name);
       await this.emit(runId, {
         type: "run.limited",
         runId,
         error: `输入内容已接近单次运行 token 上限（${budget.cap}），已停止以避免过度消耗。`,
       });
-      return { agentId: agent.id, agentName: agent.name, tools: agent.tools, resolved, budget, baseEstimate, messages, failed: false, useMock: false, limited: true, done: true };
+      return { agentId: agent.id, agentName: agent.name, tools: agent.tools, resolved, budget, baseEstimate, usageByAgent, messages, failed: false, useMock: false, limited: true, done: true };
     }
 
     const useMock = !(resolved.baseUrl && resolved.apiKey);
@@ -125,6 +197,7 @@ export class AgentGraphService {
       resolved,
       budget,
       baseEstimate,
+      usageByAgent,
       messages,
       failed: false,
       useMock,
@@ -135,13 +208,37 @@ export class AgentGraphService {
 
   // ---------- 节点：真实 LLM 多轮工具循环 ----------
   private async agentLoopNode(state: any): Promise<any> {
-    const { runId, userMessage, history, resolved, agentId, agentName, tools, budget, messages } = state;
+    const { runId, userMessage, resolved, agentId, agentName, tools, budget, messages, baseEstimate } = state;
+    const usageByAgent: Record<string, AgentUsage> = state.usageByAgent || {};
     const agentCfg = (await this.agents.getActiveAgents(state.workspaceId)).find((a) => a.id === agentId)!;
-    const agentTools = TOOL_DEFINITIONS.filter((d) => tools.includes(d.function.name));
+    const agentTools = await resolveAgentTools(state.workspaceId, tools);
+    const adapter = createChatAdapter(resolved); // #24 跨厂商归一
+    const model = agentCfg.model || resolved.model || "gpt-4o";
+    const temperature = typeof agentCfg.temperature === "number" ? agentCfg.temperature : 0.3;
 
     let msgs = messages as any[];
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const { content, toolCalls } = await this.streamChat(runId, resolved, agentCfg, msgs, agentTools);
+      let content = "";
+      let toolCalls: NormalizedToolCall[] = [];
+      try {
+        const r = await adapter.stream(msgs, agentTools, {
+          model,
+          temperature,
+          onContentDelta: (chunk) => {
+            content += chunk;
+            this.emit(runId, { type: "agent.message", runId, agent: agentName, content: chunk }).catch(() => {});
+          },
+        });
+        content = r.content;
+        toolCalls = r.toolCalls;
+      } catch (e: any) {
+        // LLM 调用失败（超时 / 接口错误）：失败行动卡 + 终态
+        await this.failRun(runId, String(e?.message ?? e), {
+          suggestions: ["模型调用失败，可重试运行、或降级到更稳定的模型、或转人工接管"],
+          actions: ["retry", "degrade_model", "handoff_human"],
+        });
+        return { messages: msgs, budget, usageByAgent, answer: "", limited: false, failed: true, done: true };
+      }
 
       if (toolCalls.length > 0) {
         msgs = [
@@ -156,49 +253,128 @@ export class AgentGraphService {
             })),
           },
         ];
-        for (const tc of toolCalls) {
-          let args: Record<string, unknown> = {};
-          try {
-            args = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
-          } catch {
-            args = {};
+
+        // #31 多工具真并发：带并发上限的池，每个工具独立 emit tool.called/tool.result（成对 + 计时）
+        let anyToolFailed = false;
+        await this.runPool(toolCalls, TOOL_CONCURRENCY, async (tc) => {
+          const callId = tc.id;
+          const startedAt = Date.now();
+          const args = parseToolArgs(tc.function.arguments);
+          const toolName = tc.function.name;
+
+          // #21 高风险工具审批（best-effort：发出审批事件并继续，真正阻塞门控需共享审批存储，见汇报）
+          if (await isHighRiskTool(toolName, state.workspaceId)) {
+            await this.emit(runId, {
+              type: "tool.approval_required",
+              runId,
+              tool: toolName,
+              reason: "高风险工具（写操作）需人工审批",
+              approvers: ["admin", "owner"],
+              actionSummary: `将执行工具 ${toolName}，参数：${JSON.stringify(args).slice(0, 200)}`,
+              policy: "高风险工具",
+            });
           }
-          await this.emit(runId, { type: "tool.called", runId, tool: tc.function.name, args });
-          const exec = await executeTool(tc.function.name, args);
-          await this.emit(runId, { type: "tool.result", runId, tool: tc.function.name, result: exec.result });
-          if (exec.retrieval) await this.emit(runId, { type: "retrieval.result", runId, documents: exec.retrieval });
-          await this.persistStep(runId, tc.function.name, args, exec.result, agentName);
-          msgs = [...msgs, { role: "tool", tool_call_id: tc.id, content: JSON.stringify(exec.result) }];
-          budget.used += this.estimateTokens(JSON.stringify(exec.result));
+
+          await this.emit(runId, { type: "tool.called", runId, tool: toolName, args, callId, startedAt });
+
+          // #22 结构化输出稳健性：工具参数结构校验，不合格则发 tool.failed 并把错误喂回模型重试
+          const def = agentTools.find((d) => d.function.name === toolName);
+          const validation = validateToolArgs(def?.function?.parameters, args);
+          if (!validation.ok) {
+            const finishedAt = Date.now();
+            await this.emit(runId, {
+              type: "tool.failed",
+              runId,
+              tool: toolName,
+              error: `参数校验失败：${validation.error}`,
+              kind: "error",
+              retriable: true,
+              reason: `validation: ${validation.error}`,
+              callId,
+              startedAt,
+              finishedAt,
+            });
+            msgs.push({
+              role: "tool",
+              tool_call_id: callId,
+              content: JSON.stringify({ error: `参数校验失败：${validation.error}` }),
+            });
+            anyToolFailed = true;
+            return;
+          }
+
+          // #19 工具超时 + 单次自动重试
+          const outcome: ToolExecOutcome = await executeToolWithTimeout(toolName, args, {
+            timeoutMs: TOOL_TIMEOUT_MS,
+            workspaceId: state.workspaceId,
+          });
+          const finishedAt = Date.now();
+          const outErr = (outcome.result as any)?.error;
+          if (outcome.failed) {
+            const errMsg = String(outErr ?? outcome.reason ?? "工具执行失败");
+            await this.emit(runId, {
+              type: "tool.failed",
+              runId,
+              tool: toolName,
+              error: errMsg,
+              kind: outcome.kind ?? "error",
+              retriable: true,
+              reason: outcome.reason,
+              callId,
+              startedAt,
+              finishedAt,
+            });
+            msgs.push({ role: "tool", tool_call_id: callId, content: JSON.stringify({ error: errMsg }) });
+            anyToolFailed = true;
+          } else {
+            await this.emit(runId, { type: "tool.result", runId, tool: toolName, result: outcome.result, callId, finishedAt });
+            if (outcome.retrieval) await this.emit(runId, { type: "retrieval.result", runId, documents: outcome.retrieval });
+            msgs.push({ role: "tool", tool_call_id: callId, content: JSON.stringify(outcome.result) });
+          }
+          await this.persistStep(runId, toolName, args, outcome.result, agentName);
+          this.addUsage(agentName, this.estimateTokens(JSON.stringify(outcome.result)), usageByAgent, budget);
+        });
+
+        // 本轮有工具失败：发出失败行动卡 + 暂停交人工信号（#20），模型仍可在下轮自我纠正
+        if (anyToolFailed) {
+          await this.emitGuidance(runId, {
+            suggestions: ["部分工具执行失败，模型可重试或调整参数；亦可降级模型 / 转人工接管"],
+            actions: ["retry", "degrade_model", "handoff_human"],
+          });
+          await this.emit(runId, { type: "run.pause", runId, reason: "存在工具执行失败，可暂停并转人工接管" });
         }
+
         if (budget.cap > 0 && budget.used > budget.cap) {
           const msg = `（已达到单次运行 token 上限 ${budget.cap}，停止以避免过度消耗）`;
           await this.emit(runId, { type: "agent.message", runId, agent: agentName, content: msg });
-          await this.failLimited(runId, budget);
+          await this.failLimited(runId, budget, agentName);
           await this.emit(runId, {
             type: "run.limited",
             runId,
             error: `本次运行已触发单次 token 上限（cap=${budget.cap}），已停止。`,
           });
-          return { messages: msgs, budget, answer: msg, limited: true, done: true };
+          return { messages: msgs, budget, usageByAgent, answer: msg, limited: true, done: true };
         }
         continue;
       }
 
       const answer = content || "(模型未返回内容)";
       budget.used += this.estimateTokens(content || "");
-      return { messages: msgs, budget, answer, limited: false, done: true };
+      this.addUsage(agentName, this.estimateTokens(content || ""), usageByAgent, budget);
+      return { messages: msgs, budget, usageByAgent, answer, limited: false, done: true };
     }
 
     const fallback = "（已达到最大工具调用轮数，停止以避免死循环）";
     await this.emit(runId, { type: "agent.message", runId, agent: agentName, content: fallback });
     budget.used += this.estimateTokens(fallback);
-    return { messages: msgs, budget, answer: fallback, limited: false, done: true };
+    this.addUsage(agentName, this.estimateTokens(fallback), usageByAgent, budget);
+    return { messages: msgs, budget, usageByAgent, answer: fallback, limited: false, done: true };
   }
 
   // ---------- 节点：无密钥时的 mock 演示 ----------
   private async mockAgentNode(state: any): Promise<any> {
     const { runId, userMessage, agentName, tools, budget } = state;
+    const usageByAgent: Record<string, AgentUsage> = state.usageByAgent || {};
     const plan: Array<{ name: string; args: Record<string, unknown> }> = [];
     if (/时间|几点|日期|date|time|now|今天|现在/i.test(userMessage)) plan.push({ name: "get_current_time", args: {} });
     const exprMatch = userMessage.match(/[\d\s.+\-*/()]{3,}/);
@@ -212,24 +388,69 @@ export class AgentGraphService {
 
     const steps = plan.filter((s) => tools.includes(s.name));
     const results: Record<string, any> = {};
+    let anyToolFailed = false;
     for (const step of steps) {
-      await this.emit(runId, { type: "tool.called", runId, tool: step.name, args: step.args });
-      const exec = await executeTool(step.name, step.args);
-      await this.emit(runId, { type: "tool.result", runId, tool: step.name, result: exec.result });
-      if (exec.retrieval) await this.emit(runId, { type: "retrieval.result", runId, documents: exec.retrieval });
-      await this.persistStep(runId, step.name, step.args, exec.result, agentName);
-      results[step.name] = exec.result;
-      budget.used += this.estimateTokens(JSON.stringify(exec.result));
+      const callId = `call_${step.name}_${Math.random().toString(36).slice(2, 8)}`;
+      const startedAt = Date.now();
+      if (await isHighRiskTool(step.name, state.workspaceId)) {
+        await this.emit(runId, {
+          type: "tool.approval_required",
+          runId,
+          tool: step.name,
+          reason: "高风险工具（写操作）需人工审批",
+          approvers: ["admin", "owner"],
+          actionSummary: `将执行工具 ${step.name}`,
+          policy: "高风险工具",
+        });
+      }
+      await this.emit(runId, { type: "tool.called", runId, tool: step.name, args: step.args, callId, startedAt });
+      const outcome = await executeToolWithTimeout(step.name, step.args, {
+        timeoutMs: TOOL_TIMEOUT_MS,
+        workspaceId: state.workspaceId,
+      });
+      const finishedAt = Date.now();
+      const outErr = (outcome.result as any)?.error;
+      if (outcome.failed) {
+        const errMsg = String(outErr ?? outcome.reason ?? "工具执行失败");
+        await this.emit(runId, {
+          type: "tool.failed",
+          runId,
+          tool: step.name,
+          error: errMsg,
+          kind: outcome.kind ?? "error",
+          retriable: true,
+          reason: "mock 工具执行失败",
+          callId,
+          startedAt,
+          finishedAt,
+        });
+        results[step.name] = { error: errMsg };
+        anyToolFailed = true;
+      } else {
+        await this.emit(runId, { type: "tool.result", runId, tool: step.name, result: outcome.result, callId, finishedAt });
+        if (outcome.retrieval) await this.emit(runId, { type: "retrieval.result", runId, documents: outcome.retrieval });
+        results[step.name] = outcome.result;
+      }
+      await this.persistStep(runId, step.name, step.args, outcome.result, agentName);
+      budget.used += this.estimateTokens(JSON.stringify(outcome.result));
+      this.addUsage(agentName, this.estimateTokens(JSON.stringify(outcome.result)), usageByAgent, budget);
+    }
+
+    if (anyToolFailed) {
+      await this.emitGuidance(runId, {
+        suggestions: ["演示模式下部分工具失败，可重试或转人工接管"],
+        actions: ["retry", "handoff_human"],
+      });
     }
 
     if (budget.cap > 0 && budget.used > budget.cap) {
-      await this.failLimited(runId, budget);
+      await this.failLimited(runId, budget, agentName);
       await this.emit(runId, {
         type: "run.limited",
         runId,
         error: `本次运行已触发单次 token 上限（cap=${budget.cap}），已停止。`,
       });
-      return { budget, answer: `（已达到单次运行 token 上限 ${budget.cap}，已停止）`, limited: true, done: true };
+      return { budget, usageByAgent, answer: `（已达到单次运行 token 上限 ${budget.cap}，已停止）`, limited: true, done: true };
     }
 
     let answer: string;
@@ -256,12 +477,13 @@ export class AgentGraphService {
     }
     await this.streamText(runId, agentName, answer);
     budget.used += this.estimateTokens(answer);
-    return { budget, answer, limited: false, done: true };
+    this.addUsage(agentName, this.estimateTokens(answer), usageByAgent, budget);
+    return { budget, usageByAgent, answer, limited: false, done: true };
   }
 
-  // ---------- 节点：收尾（落库答案 / 标记终态 / 发完成事件） ----------
+  // ---------- 节点：收尾（落库答案 / 标记终态 / 发完成事件 + #25 用量事件） ----------
   private async finalizeNode(state: any): Promise<any> {
-    const { runId, sessionId, workspaceId, answer, limited, failed, budget, baseEstimate } = state;
+    const { runId, sessionId, workspaceId, answer, limited, failed, budget, baseEstimate, usageByAgent } = state;
     if (failed || limited) {
       // 失败/受限运行：状态与事件已在前面节点写入，这里无需再处理
       return { done: true };
@@ -279,6 +501,36 @@ export class AgentGraphService {
         data: { status: "COMPLETED", finishedAt: new Date(), totalTokens: budget.used, totalCost: costUsd },
       })
       .catch(() => {});
+
+    // #25 成本按 agent 维度归因：本 run 的 byAgent 明细 + 本会话累计
+    const byAgent = Object.entries((usageByAgent || {}) as Record<string, AgentUsage>).map(([agent, u]) => ({
+      agent,
+      promptTokens: u.promptTokens,
+      completionTokens: u.completionTokens,
+      costUsd: Number((((u.promptTokens + u.completionTokens) / 1000) * 0.01).toFixed(4)),
+    }));
+    // 本会话累计：历史已完成 run 的 token/cost 之和 + 本次
+    const prior = await this.prisma.agentRun
+      .aggregate({
+        where: { sessionId, NOT: { id: runId }, status: "COMPLETED" },
+        _sum: { totalTokens: true, totalCost: true },
+      })
+      .catch(() => ({ _sum: { totalTokens: null, totalCost: null } }));
+    const priorTokens = Number(prior._sum.totalTokens ?? 0);
+    const priorCost = Number(prior._sum.totalCost ?? 0);
+    const sessionTotalTokens = priorTokens + budget.used;
+    const sessionCostUsd = Number((priorCost + costUsd).toFixed(4));
+    await this.emit(runId, {
+      type: "usage",
+      runId,
+      byAgent,
+      session: {
+        promptTokens,
+        completionTokens: Math.max(0, sessionTotalTokens - promptTokens),
+        costUsd: sessionCostUsd,
+      },
+    });
+
     await this.emit(runId, { type: "token.usage", runId, promptTokens, completionTokens, costUsd });
     await this.emit(runId, { type: "run.completed", runId, output: answer });
     return { done: true };
@@ -328,6 +580,7 @@ export class AgentGraphService {
       tools: [],
       budget: { cap: 0, used: 0 },
       baseEstimate: 0,
+      usageByAgent: {},
       answer: "",
       limited: false,
       done: false,
@@ -336,7 +589,7 @@ export class AgentGraphService {
   }
 
   // ===================== 复用自原 RunnerService 的工具方法 =====================
-  private async failLimited(runId: string, budget: { cap: number; used: number }) {
+  private async failLimited(runId: string, budget: { cap: number; used: number }, agentName = "Assistant") {
     await this.prisma.agentRun
       .update({
         where: { id: runId },
@@ -348,6 +601,12 @@ export class AgentGraphService {
         },
       })
       .catch(() => {});
+    // 受限态：发出失败行动卡（含降级/转人工）与暂停交人工信号（#20）
+    await this.emitGuidance(runId, {
+      suggestions: ["已达单次 token 上限，可降级到更小模型、或转人工接管后继续"],
+      actions: ["degrade_model", "handoff_human", "retry"],
+    });
+    await this.emit(runId, { type: "run.pause", runId, reason: "达到单次运行 token 上限，可暂停并转人工接管" });
   }
 
   private routeLocal(
@@ -404,94 +663,6 @@ export class AgentGraphService {
     return Math.ceil((text?.length || 0) / 4);
   }
 
-  /** 以 stream:true 调用 LLM，实时转发 delta.content，并累积 tool_calls */
-  private async streamChat(
-    runId: string,
-    resolved: ResolvedProvider,
-    agentCfg: RuntimeAgent,
-    messages: any[],
-    agentTools: any[],
-  ): Promise<{ content: string; toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> }> {
-    const agentName = agentCfg.name;
-    const model = agentCfg.model || resolved.model || "gpt-4o";
-    const temperature = typeof agentCfg.temperature === "number" ? agentCfg.temperature : 0.3;
-    const body: any = { model, messages, temperature, stream: true };
-    if (agentTools.length) {
-      body.tools = agentTools;
-      body.tool_choice = "auto";
-    }
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 60_000); // LLM 最长 60s，超时即放弃，避免 worker 永久挂起
-    let res: Response;
-    try {
-      res = await fetch(`${resolved.baseUrl.replace(/\/$/, "")}/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${resolved.apiKey}` },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-    } catch (e: any) {
-      clearTimeout(timeout);
-      if (e?.name === "AbortError") throw new Error("LLM 请求超时（>60s）");
-      throw e;
-    }
-    clearTimeout(timeout);
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`LLM 接口返回 ${res.status}: ${txt.slice(0, 400)}`);
-    }
-    if (!res.body) throw new Error("LLM 未返回流");
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    let content = "";
-    const tcAcc: Record<number, { id?: string; name?: string; arguments: string }> = {};
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop() ?? "";
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith("data:")) continue;
-        const data = line.slice(5).trim();
-        if (!data || data === "[DONE]") continue;
-        let json: any;
-        try {
-          json = JSON.parse(data);
-        } catch {
-          continue;
-        }
-        const delta = json?.choices?.[0]?.delta;
-        if (!delta) continue;
-        if (typeof delta.content === "string" && delta.content) {
-          content += delta.content;
-          this.emit(runId, { type: "agent.message", runId, agent: agentName, content: delta.content }).catch(() => {});
-        }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = typeof tc.index === "number" ? tc.index : 0;
-            tcAcc[idx] = tcAcc[idx] || { arguments: "" };
-            if (tc.id) tcAcc[idx].id = tc.id;
-            if (tc.function?.name) tcAcc[idx].name = tc.function.name;
-            tcAcc[idx].arguments += tc.function?.arguments ?? "";
-          }
-        }
-      }
-    }
-
-    const toolCalls = Object.values(tcAcc)
-      .filter((t) => t.name)
-      .map((t) => ({
-        id: t.id ?? `call_${Math.random().toString(36).slice(2)}`,
-        function: { name: t.name as string, arguments: t.arguments },
-      }));
-    return { content, toolCalls };
-  }
-
   private async streamText(runId: string, agent: string, text: string) {
     const chunks = text.match(/[\s\S]{1,4}/g) ?? [text];
     for (const c of chunks) {
@@ -515,5 +686,18 @@ export class AgentGraphService {
         },
       })
       .catch(() => {});
+  }
+
+  /** #31 带并发上限的任务池：并发执行 items，最多 limit 个同时进行 */
+  private async runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+    if (items.length === 0) return;
+    let cursor = 0;
+    const executors = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        await worker(items[idx]);
+      }
+    });
+    await Promise.all(executors);
   }
 }

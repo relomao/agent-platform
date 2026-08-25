@@ -7,6 +7,7 @@ import { ProviderConfigModule } from "./provider-config/provider-config.module";
 import { ChatModule } from "./chat/chat.module";
 import { SettingsModule } from "./settings/settings.module";
 import { AgentsModule } from "./agents/agents.module";
+import { McpModule } from "./mcp/mcp.module";
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { AgentsModule } from "./agents/agents.module";
     ChatModule,
     SettingsModule,
     AgentsModule,
+    McpModule,
   ],
 })
 export class AppModule {}

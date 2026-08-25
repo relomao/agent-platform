@@ -66,6 +66,8 @@ export interface ResolvedProvider {
   baseUrl: string;
   apiKey: string; // 明文（来自 page 或运行时解密后的 env），仅在服务端内存中使用
   model: string;
+  /** 厂商类型（openai/deepseek/qwen/anthropic/azure/custom）。用于 provider 层归一工具调用解析；缺省按 OpenAI 兼容处理。 */
+  provider?: string;
   source: { baseUrl: ResolvedSource; apiKey: ResolvedSource; model: ResolvedSource };
 }
 

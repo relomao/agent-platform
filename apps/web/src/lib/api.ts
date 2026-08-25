@@ -35,6 +35,37 @@ export interface NotifyView {
   onRunLimited: boolean;
 }
 
+export interface McpServerView {
+  id: string;
+  name: string;
+  transport: "http" | "sse";
+  url: string;
+  authType: "none" | "bearer" | "header";
+  enabled: boolean;
+  readOnlyHint: boolean;
+  toolNamePrefix: string | null;
+  hasSecret: boolean;
+  hasHeaders: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateMcpServerDto {
+  name: string;
+  transport?: "http" | "sse";
+  url: string;
+  authType?: "none" | "bearer" | "header";
+  secret?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  readOnlyHint?: boolean;
+  toolNamePrefix?: string;
+}
+
+export type UpdateMcpServerDto = Partial<CreateMcpServerDto>;
+
 export interface SessionMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -242,6 +273,23 @@ export const api = {
   testNotify: (wsId: string) =>
     request<{ ok: boolean }>(`/workspaces/${wsId}/settings/notify/test`, { method: "POST" }),
 
+  // MCP Server 管理
+  listMcpServers: (wsId: string) => request<McpServerView[]>(`/workspaces/${wsId}/mcp/servers`),
+  createMcpServer: (wsId: string, dto: CreateMcpServerDto) =>
+    request<McpServerView>(`/workspaces/${wsId}/mcp/servers`, {
+      method: "POST",
+      body: JSON.stringify(dto),
+    }),
+  updateMcpServer: (wsId: string, id: string, dto: UpdateMcpServerDto) =>
+    request<McpServerView>(`/workspaces/${wsId}/mcp/servers/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(dto),
+    }),
+  deleteMcpServer: (wsId: string, id: string) =>
+    request<{ deleted: boolean }>(`/workspaces/${wsId}/mcp/servers/${id}`, { method: "DELETE" }),
+  syncMcpServer: (wsId: string, id: string) =>
+    request<McpServerView>(`/workspaces/${wsId}/mcp/servers/${id}/sync`, { method: "POST" }),
+
   // 对话历史（按会话恢复多轮上下文）
   getSessionMessages: (wsId: string, sessionId: string) =>
     request<SessionMessage[]>(`/workspaces/${wsId}/sessions/${sessionId}/messages`),
@@ -262,34 +310,106 @@ export const api = {
   rejectRun: (wsId: string, runId: string) =>
     request<{ ok: boolean; status: string }>(`/workspaces/${wsId}/runs/${runId}/reject`, { method: "POST" }),
 
+  // 响应 agent.ask 反问：把补充信息回传，后端在同 run 续跑（Q3，后端端点待实现）
+  respondToAsk: (wsId: string, runId: string, answer: string) =>
+    request<{ ok: boolean }>(`/workspaces/${wsId}/runs/${runId}/ask`, {
+      method: "POST",
+      body: JSON.stringify({ answer }),
+    }),
+
+  // Q5 工具失败后的自愈动作（后端端点待实现）
+  retryTool: (wsId: string, runId: string, tool: string) =>
+    request<{ ok: boolean }>(`/workspaces/${wsId}/runs/${runId}/tools/${encodeURIComponent(tool)}/retry`, {
+      method: "POST",
+    }),
+  switchModel: (wsId: string, runId: string, tool: string) =>
+    request<{ ok: boolean }>(`/workspaces/${wsId}/runs/${runId}/tools/${encodeURIComponent(tool)}/switch-model`, {
+      method: "POST",
+    }),
+
+  // Q8 工具级审批（后端端点待实现）
+  approveTool: (wsId: string, runId: string, tool: string) =>
+    request<{ ok: boolean }>(`/workspaces/${wsId}/runs/${runId}/tools/${encodeURIComponent(tool)}/approve`, {
+      method: "POST",
+    }),
+  rejectTool: (wsId: string, runId: string, tool: string) =>
+    request<{ ok: boolean }>(`/workspaces/${wsId}/runs/${runId}/tools/${encodeURIComponent(tool)}/reject`, {
+      method: "POST",
+    }),
+
+  // Q6 失败恢复建议卡动作（后端端点待实现）
+  handoffRun: (wsId: string, runId: string) =>
+    request<{ ok: boolean }>(`/workspaces/${wsId}/runs/${runId}/handoff`, { method: "POST" }),
+  subscribeRecovery: (wsId: string, runId: string) =>
+    request<{ ok: boolean }>(`/workspaces/${wsId}/runs/${runId}/notify-recovery`, { method: "POST" }),
+
   createRun: (wsId: string, message: string, sessionId?: string) =>
     request<{ runId: string; sessionId: string }>(`/workspaces/${wsId}/runs`, {
       method: "POST",
       body: JSON.stringify({ message, sessionId }),
     }),
 
-  /** 消费 SSE 事件流（fetch stream，支持 Authorization 头） */
-  streamRun: async (runId: string, onEvent: (e: AgentStreamEvent) => void) => {
+  /**
+   * 消费 SSE 事件流（fetch stream，支持 Authorization 头）+ 断线重连。
+   * 后端 streamRun 为「读事件」模式：每（重）连接都会 replay 全量 + 之后 tail 增量，
+   * 因此调用方需在 onReset 中清空进行中的瞬时状态，保证幂等重放（重连后从空状态重建 assistant turn）。
+   * 若流在没有终态事件时结束（网络断开 / Worker 崩溃），自动退避重连，最多 maxRetries 次；
+   * 重连耗尽则抛错，由 UI 提示「点击恢复」。配合 AbortSignal 可手动停止。
+   */
+  subscribeRun: async (
+    runId: string,
+    opts: {
+      signal?: AbortSignal;
+      maxRetries?: number;
+      onReset?: () => void;
+      onEvent: (e: AgentStreamEvent) => void;
+      isTerminal?: (e: AgentStreamEvent) => boolean;
+    },
+  ): Promise<void> => {
     const token = auth.getToken();
-    const res = await fetch(`${BASE}/runs/${runId}/events`, {
-      headers: token ? { authorization: `Bearer ${token}` } : {},
-    });
-    if (!res.ok || !res.body) throw new Error("SSE 连接失败");
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
+    const maxRetries = opts.maxRetries ?? 4;
+    const isTerminal =
+      opts.isTerminal ?? ((e: AgentStreamEvent) => ["run.completed", "run.failed", "run.limited"].includes(e.type));
+    let attempt = 0;
+    // 循环：重连会再次 replay 全量，onReset 负责清空瞬时状态保证幂等
+    // eslint-disable-next-line no-constant-condition
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const parts = buf.split("\n\n");
-      buf = parts.pop() ?? "";
-      for (const part of parts) {
-        const line = part.split("\n").find((l) => l.startsWith("data:"));
-        if (!line) continue;
-        const json = line.slice(5).trim();
-        if (json) onEvent(JSON.parse(json) as AgentStreamEvent);
+      if (opts.signal?.aborted) return;
+      opts.onReset?.(); // 每次（重）连接前清空瞬时状态
+      let sawTerminal = false;
+      try {
+        const res = await fetch(`${BASE}/runs/${runId}/events`, {
+          headers: token ? { authorization: `Bearer ${token}` } : {},
+          signal: opts.signal,
+        });
+        if (!res.ok || !res.body) throw new Error("SSE 连接失败");
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const parts = buf.split("\n\n");
+          buf = parts.pop() ?? "";
+          for (const part of parts) {
+            const line = part.split("\n").find((l) => l.startsWith("data:"));
+            if (!line) continue;
+            const json = line.slice(5).trim();
+            if (!json) continue;
+            const e = JSON.parse(json) as AgentStreamEvent;
+            opts.onEvent(e);
+            if (isTerminal(e)) sawTerminal = true;
+          }
+        }
+      } catch (err) {
+        if (opts.signal?.aborted) return;
+        // 网络错误：落入下方重连逻辑
       }
+      if (sawTerminal) return;
+      attempt += 1;
+      if (attempt > maxRetries) throw new Error("连接多次重连仍失败，请点击恢复");
+      await new Promise((r) => setTimeout(r, Math.min(800 * attempt, 5000)));
     }
   },
 };

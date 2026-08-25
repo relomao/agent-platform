@@ -10,6 +10,7 @@ import {
   Bell,
   Boxes,
   Workflow,
+  Plug,
 } from "lucide-react";
 
 interface NavItem {
@@ -31,6 +32,7 @@ const SETTINGS: NavItem[] = [
   { to: "/settings/billing", label: "成本限额", icon: Wallet },
   { to: "/settings/approval", label: "审批策略", icon: GitBranch },
   { to: "/settings/notify", label: "通知设置", icon: Bell },
+  { to: "/settings/mcp", label: "MCP 服务器", icon: Plug },
 ];
 
 function Item({ item, onNavigate }: { item: NavItem; onNavigate?: () => void }) {

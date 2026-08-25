@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { TOOL_DEFINITIONS } from "../chat/tools";
+import { McpRegistryService } from "../mcp/mcp-registry.service";
 import { SaveAgentDto } from "./agents.dto";
 
 /** runner 在调度时所需的精简 agent 结构（与 runner.service 的 AgentConfig 对齐） */
@@ -91,7 +92,10 @@ const DEFAULT_AGENTS: Array<{
 
 @Injectable()
 export class AgentsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly mcp: McpRegistryService,
+  ) {}
 
   /** 列出某工作空间全部专家（含未启用），按 order 升序，供编排设置页使用。
    *  若该空间尚无任何专家，先注入默认 4 个（工厂预设），保证页面非空且可编辑。 */
@@ -104,13 +108,26 @@ export class AgentsService {
     });
   }
 
-  /** 可用工具注册表：由后端代码定义的全部工具（名称 + 描述 + 参数），供 UI 勾选绑定 */
-  getToolRegistry(): ToolRegistryEntry[] {
-    return TOOL_DEFINITIONS.map((d) => ({
+  /** 可用工具注册表：后端代码定义的全部工具 + 本工作空间已接入的 MCP 工具（名称 + 描述 + 参数），供 UI 勾选绑定 */
+  async getToolRegistry(workspaceId: string): Promise<ToolRegistryEntry[]> {
+    const native = TOOL_DEFINITIONS.map((d) => ({
       name: d.function.name,
       description: d.function.description,
       parameters: d.function.parameters as Record<string, unknown>,
     }));
+    let mcp: ToolRegistryEntry[] = [];
+    try {
+      const defs = await this.mcp.getMcpToolDefs(workspaceId);
+      mcp = defs.map((d) => ({
+        name: d.name,
+        description: d.description,
+        parameters: d.parameters,
+      }));
+    } catch {
+      // MCP 注册表不可用时降级：仅返回内置工具，不阻断专家编辑页
+      mcp = [];
+    }
+    return [...native, ...mcp];
   }
 
   /** 创建专家 */

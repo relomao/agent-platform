@@ -8,7 +8,8 @@ function makeService() {
       findUnique: vi.fn(),
     },
   } as any;
-  return { svc: new AgentsService(prisma), prisma };
+  const mcp = { getMcpToolDefs: vi.fn().mockResolvedValue([]) } as any;
+  return { svc: new AgentsService(prisma, mcp), prisma, mcp };
 }
 
 describe('AgentsService.findOne (缺陷1：补充 GET /agents/:id)', () => {

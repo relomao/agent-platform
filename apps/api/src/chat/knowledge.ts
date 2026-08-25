@@ -152,12 +152,77 @@ const CHUNKS: IndexedChunk[] = (() => {
 })();
 
 /**
+ * 外部知识库来源（由 knowledge 项目通过 api-key 提供对外检索 API）。
+ * 配置优先级：运行时 setKnowledgeSource() > 环境变量 KNOWLEDGE_BASE_URL / KNOWLEDGE_API_KEY。
+ * 这样 agent-platform 的「企业知识库检索」即可直接挂载 knowledge 项目作为生产级 RAG 底座。
+ */
+export interface KnowledgeSource {
+  baseUrl: string;
+  apiKey: string;
+}
+let externalSource: KnowledgeSource | null = null;
+export function setKnowledgeSource(cfg: KnowledgeSource | null): void {
+  externalSource = cfg;
+}
+export function getKnowledgeSource(): KnowledgeSource | null {
+  return externalSource;
+}
+// 模块加载时尝试从环境变量引导（knowledge 项目签发的 api-key）
+if (process.env.KNOWLEDGE_BASE_URL && process.env.KNOWLEDGE_API_KEY) {
+  setKnowledgeSource({ baseUrl: process.env.KNOWLEDGE_BASE_URL, apiKey: process.env.KNOWLEDGE_API_KEY });
+}
+
+/**
+ * 调用 knowledge 项目对外检索 API（POST /v1/retrieve，Bearer api-key）。
+ * 返回字段与本地 RetrievedChunk 完全对齐（id / title / content / score / source），
+ * 因此 search_docs 工具与前端 retrieval.result 渲染均无需改动。
+ */
+export async function retrieveExternal(query: string, topK: number, cfg: KnowledgeSource): Promise<RetrievedChunk[]> {
+  const url = cfg.baseUrl.replace(/\/+$/, "") + "/v1/retrieve";
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${cfg.apiKey}` },
+    body: JSON.stringify({ query, top_k: topK }),
+  });
+  if (!res.ok) throw new Error(`knowledge 检索失败 HTTP ${res.status}`);
+  const data = (await res.json()) as unknown;
+  const arr = Array.isArray(data) ? data : (((data as { results?: unknown[] })?.results ?? []) as unknown[]);
+  return arr.slice(0, topK).map((d, i) => {
+    const o = d as Record<string, unknown>;
+    return {
+      id: String(o.id ?? `k-${i}`),
+      title: String(o.title ?? ""),
+      content: String(o.content ?? ""),
+      score: Number(o.score ?? 0),
+      source: String(o.source ?? ""),
+    };
+  });
+}
+
+/**
  * 在知识库中检索与 query 最相关的文档片段。
+ * 若已配置外部知识库（knowledge 项目），优先走外部检索；失败则回退本地 demo 检索，
+ * 保证「企业知识库检索」在任意环境下都不会中断（也与前端 retrieval.result 渲染解耦）。
  * @param query 检索关键词 / 问题
  * @param topK 返回前 K 个片段
- * @param minScore 最小相似度阈值（过滤无关结果）
+ * @param minScore 本地检索的最小相似度阈值（外部检索忽略）
+ * @param external 显式指定的外部来源（不传则读全局配置）
  */
-export function retrieve(query: string, topK = 3, minScore = 0.04): RetrievedChunk[] {
+export async function retrieve(
+  query: string,
+  topK = 3,
+  minScore = 0.04,
+  external?: KnowledgeSource | null,
+): Promise<RetrievedChunk[]> {
+  const src = external ?? getKnowledgeSource();
+  if (src) {
+    try {
+      return await retrieveExternal(query, topK, src);
+    } catch (e) {
+      console.warn("[knowledge] 外部检索失败，回退本地 demo 检索：", (e as Error)?.message ?? e);
+    }
+  }
+  // 本地 demo 检索（字符 bigram + 词频向量 + 余弦相似度）
   const qv = toVec(tokenize(query));
   const scored = CHUNKS.map((c) => ({ ...c, score: Number(cosine(qv, c._vec).toFixed(4)) }))
     .filter((c) => c.score >= minScore)

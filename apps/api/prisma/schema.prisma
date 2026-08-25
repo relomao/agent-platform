@@ -39,6 +39,7 @@ model Workspace {
   updatedAt     DateTime        @updatedAt
   memberships   Membership[]
   providerConfigs ProviderConfig[]
+  mcpServers    McpServer[]
   agents        Agent[]
   agentRuns     AgentRun[]
   messages      Message[]
@@ -81,6 +82,36 @@ model ProviderConfig {
   updatedAt     DateTime @updatedAt
 
   @@unique([workspaceId, name])
+}
+
+// ============ MCP Server 注册（外部工具来源，workspace 隔离） ============
+model McpServer {
+  id          String   @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+
+  name        String   // 展示名，如 "公司内部工单系统"
+  transport   String   @default("http") // http（Streamable HTTP）/ sse（旧式 SSE）
+  url         String   // 服务端地址；仅允许 https:// 或 http://localhost
+  authType    String   @default("none") // none / bearer / header
+  // 鉴权密钥：AES-256-GCM 加密后存储，绝不存明文；UI 只读时返回掩码
+  secretsEnc  String?
+  // 静态请求头（如自定义鉴权），同样加密存储
+  headersEnc  String?
+
+  enabled     Boolean  @default(true)
+  // 只读 hint：false = 该 Server 工具视为写操作，走高风险审批门控
+  readOnlyHint Boolean @default(false)
+  // 工具名前缀：为空时自动取 sanitize(name)；前缀始终施加（强制前缀，防同名错执行）
+  toolNamePrefix String?
+
+  lastSyncAt  DateTime? // 最近一次 tools/list 成功时间
+  lastError   String?   // 最近一次连接/列举错误（便于运营排查）
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([workspaceId, name])
+  @@index([workspaceId, enabled])
 }
 
 // ============ Agent / Run / Trace ============

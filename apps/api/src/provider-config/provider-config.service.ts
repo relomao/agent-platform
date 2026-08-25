@@ -231,6 +231,8 @@ export class ProviderConfigService {
       const preset = PROVIDER_PRESETS[cfg.provider as keyof typeof PROVIDER_PRESETS];
       if (preset?.defaultModel) resolved.model = preset.defaultModel;
     }
+    // 携带厂商类型，供 LLM provider 层按厂商归一工具调用解析（#24）
+    resolved.provider = cfg?.provider;
     return resolved;
   }
 

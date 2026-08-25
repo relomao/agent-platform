@@ -1,0 +1,288 @@
+import { useCallback, useEffect, useState } from "react";
+import { api, type CreateMcpServerDto, type McpServerView, type UpdateMcpServerDto } from "../../lib/api";
+import { useStore } from "../../store";
+import { Button } from "../../components/ui/button";
+import { Input, Label } from "../../components/ui/input";
+import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
+import { Badge } from "../../components/ui/badge";
+import { Boxes, Loader2, PlugZap, RefreshCw, Save, Trash2 } from "lucide-react";
+
+function blankForm(): CreateMcpServerDto {
+  return {
+    name: "",
+    url: "",
+    transport: "http",
+    authType: "none",
+    secret: "",
+    readOnlyHint: false,
+    toolNamePrefix: "",
+    enabled: true,
+  };
+}
+
+export function McpServersSettings() {
+  const wsId = useStore((s) => s.workspaceId);
+  const [servers, setServers] = useState<McpServerView[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState<CreateMcpServerDto>(blankForm());
+  const [saving, setSaving] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const flash = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 2500);
+  };
+
+  const load = useCallback(async () => {
+    if (!wsId) return;
+    setLoading(true);
+    try {
+      setServers(await api.listMcpServers(wsId));
+    } catch (e: any) {
+      flash(`加载失败：${e?.message ?? e}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [wsId]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const openNew = () => {
+    setEditingId(null);
+    setForm(blankForm());
+    setShowForm(true);
+  };
+
+  const openEdit = (s: McpServerView) => {
+    setEditingId(s.id);
+    setForm({
+      name: s.name,
+      url: s.url,
+      transport: s.transport,
+      authType: s.authType,
+      readOnlyHint: s.readOnlyHint,
+      toolNamePrefix: s.toolNamePrefix ?? "",
+      enabled: s.enabled,
+      secret: "",
+    });
+    setShowForm(true);
+  };
+
+  const set = <K extends keyof CreateMcpServerDto>(k: K, v: CreateMcpServerDto[K]) =>
+    setForm((f) => ({ ...f, [k]: v }));
+
+  const submit = async () => {
+    if (!wsId) return;
+    if (!form.name?.trim() || !form.url?.trim()) {
+      flash("名称与 URL 必填");
+      return;
+    }
+    setSaving(true);
+    try {
+      if (editingId) {
+        // 仅非空字段提交（密钥留空表示保留原值）
+        const dto: UpdateMcpServerDto = { ...form };
+        if (!dto.secret) delete dto.secret;
+        await api.updateMcpServer(wsId, editingId, dto);
+        flash("已更新");
+      } else {
+        await api.createMcpServer(wsId, form as CreateMcpServerDto);
+        flash("已创建");
+      }
+      setShowForm(false);
+      await load();
+    } catch (e: any) {
+      flash(`保存失败：${e?.message ?? e}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async (id: string) => {
+    if (!wsId) return;
+    if (!confirm("确认删除该 MCP Server？")) return;
+    try {
+      await api.deleteMcpServer(wsId, id);
+      flash("已删除");
+      await load();
+    } catch (e: any) {
+      flash(`删除失败：${e?.message ?? e}`);
+    }
+  };
+
+  const sync = async (id: string) => {
+    if (!wsId) return;
+    setSyncingId(id);
+    try {
+      await api.syncMcpServer(wsId, id);
+      flash("同步完成");
+      await load();
+    } catch (e: any) {
+      flash(`同步失败：${e?.message ?? e}`);
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Boxes className="h-5 w-5 text-indigo-400" />
+          <h2 className="text-lg font-semibold text-zinc-100">MCP 服务</h2>
+        </div>
+        {!showForm && (
+          <Button onClick={openNew}>
+            <PlugZap className="mr-1 h-4 w-4" /> 接入 MCP Server
+          </Button>
+        )}
+      </div>
+
+      {toast && (
+        <div className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-sm text-indigo-200">
+          {toast}
+        </div>
+      )}
+
+      {showForm && (
+        <Card>
+          <CardHeader>
+            <CardTitle>{editingId ? "编辑 MCP Server" : "接入 MCP Server"}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <Label>名称 *</Label>
+                <Input value={form.name ?? ""} onChange={(e) => set("name", e.target.value)} placeholder="如 公司内部工单" />
+              </div>
+              <div>
+                <Label>服务地址 URL *</Label>
+                <Input
+                  value={form.url ?? ""}
+                  onChange={(e) => set("url", e.target.value)}
+                  placeholder="https://host/mcp 或 https://host/sse"
+                />
+              </div>
+              <div>
+                <Label>传输协议</Label>
+                <select
+                  className="w-full rounded-md border border-line bg-card px-3 py-2 text-sm text-zinc-100"
+                  value={form.transport}
+                  onChange={(e) => set("transport", e.target.value as "http" | "sse")}
+                >
+                  <option value="http">Streamable HTTP</option>
+                  <option value="sse">SSE</option>
+                </select>
+              </div>
+              <div>
+                <Label>鉴权方式</Label>
+                <select
+                  className="w-full rounded-md border border-line bg-card px-3 py-2 text-sm text-zinc-100"
+                  value={form.authType}
+                  onChange={(e) => set("authType", e.target.value as "none" | "bearer" | "header")}
+                >
+                  <option value="none">无</option>
+                  <option value="bearer">Bearer Token</option>
+                  <option value="header">自定义请求头</option>
+                </select>
+              </div>
+              {(form.authType === "bearer" || form.authType === "header") && (
+                <div>
+                  <Label>{form.authType === "bearer" ? "Token（Bearer）" : "密钥（header 模式下作值）"}</Label>
+                  <Input
+                    type="password"
+                    value={form.secret ?? ""}
+                    onChange={(e) => set("secret", e.target.value)}
+                    placeholder={editingId ? "留空保留原值" : ""}
+                  />
+                </div>
+              )}
+              <div>
+                <Label>工具名前缀（可选）</Label>
+                <Input
+                  value={form.toolNamePrefix ?? ""}
+                  onChange={(e) => set("toolNamePrefix", e.target.value)}
+                  placeholder="留空则自动取服务名"
+                />
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-sm text-zinc-300">
+              <input
+                type="checkbox"
+                checked={!!form.readOnlyHint}
+                onChange={(e) => set("readOnlyHint", e.target.checked)}
+              />
+              只读服务（不视为写操作，跳过人工审批）
+            </label>
+            <label className="flex items-center gap-2 text-sm text-zinc-300">
+              <input
+                type="checkbox"
+                checked={!!form.enabled}
+                onChange={(e) => set("enabled", e.target.checked)}
+              />
+              启用（参与工具注册）
+            </label>
+            <div className="flex gap-2 pt-1">
+              <Button onClick={submit} disabled={saving}>
+                {saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Save className="mr-1 h-4 w-4" />} 保存
+              </Button>
+              <Button variant="ghost" onClick={() => setShowForm(false)}>
+                取消
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {loading ? (
+        <div className="flex items-center gap-2 text-zinc-400">
+          <Loader2 className="h-4 w-4 animate-spin" /> 加载中…
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {servers && servers.length === 0 && (
+            <p className="text-sm text-zinc-500">尚未接入任何 MCP Server。</p>
+          )}
+          {servers?.map((s) => (
+            <Card key={s.id}>
+              <CardContent className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-zinc-100">{s.name}</span>
+                    <Badge variant={s.enabled ? "default" : "outline"}>{s.transport.toUpperCase()}</Badge>
+                    {!s.readOnlyHint && <Badge className="bg-red-500/15 text-red-300">写型</Badge>}
+                    {s.hasSecret && <Badge variant="secondary">已配置密钥</Badge>}
+                  </div>
+                  <div className="flex gap-2">
+                    <Button variant="ghost" className="h-8 px-2 py-1" onClick={() => sync(s.id)} disabled={syncingId === s.id}>
+                      {syncingId === s.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                    </Button>
+                    <Button variant="ghost" className="h-8 px-2 py-1" onClick={() => openEdit(s)}>
+                      编辑
+                    </Button>
+                    <Button variant="ghost" className="h-8 px-2 py-1" onClick={() => remove(s.id)}>
+                      <Trash2 className="h-4 w-4 text-red-400" />
+                    </Button>
+                  </div>
+                </div>
+                <p className="text-xs text-zinc-500">{s.url}</p>
+                {s.lastError ? (
+                  <p className="text-xs text-red-400">同步错误：{s.lastError}</p>
+                ) : (
+                  <p className="text-xs text-zinc-500">
+                    最近同步：{s.lastSyncAt ? new Date(s.lastSyncAt).toLocaleString() : "尚未"}
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

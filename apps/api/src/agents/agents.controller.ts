@@ -15,10 +15,10 @@ export class AgentsController {
     return this.svc.list(workspaceId);
   }
 
-  /** 可用工具注册表（由后端代码定义），供编排页勾选绑定 */
+  /** 可用工具注册表（内置工具 + 本工作空间 MCP 工具），供编排页勾选绑定 */
   @Get("tool-registry")
-  toolRegistry() {
-    return this.svc.getToolRegistry();
+  toolRegistry(@Param("workspaceId") workspaceId: string) {
+    return this.svc.getToolRegistry(workspaceId);
   }
 
   /** 单个专家详情（前端编辑页加载用） */
