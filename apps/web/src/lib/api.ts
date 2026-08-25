@@ -38,14 +38,17 @@ export interface NotifyView {
 export interface McpServerView {
   id: string;
   name: string;
-  transport: "http" | "sse";
-  url: string;
+  transport: "http" | "sse" | "stdio";
+  url: string | null;
+  command: string | null;
+  args: string[] | null;
   authType: "none" | "bearer" | "header";
   enabled: boolean;
   readOnlyHint: boolean;
   toolNamePrefix: string | null;
   hasSecret: boolean;
   hasHeaders: boolean;
+  hasEnv: boolean;
   lastSyncAt: string | null;
   lastError: string | null;
   createdAt: string;
@@ -54,11 +57,14 @@ export interface McpServerView {
 
 export interface CreateMcpServerDto {
   name: string;
-  transport?: "http" | "sse";
-  url: string;
+  transport?: "http" | "sse" | "stdio";
+  url?: string;
+  command?: string;
+  args?: string[];
   authType?: "none" | "bearer" | "header";
   secret?: string;
   headers?: Record<string, string>;
+  env?: Record<string, string>;
   enabled?: boolean;
   readOnlyHint?: boolean;
   toolNamePrefix?: string;

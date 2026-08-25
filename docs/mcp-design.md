@@ -33,12 +33,12 @@ MCP（Model Context Protocol）让 Agent 调用由**外部 MCP Server** 托管�
 
 | Phase | 范围 | 风险 | 关键难点 |
 | --- | --- | --- | --- |
-| **Phase 0（本文重点）** | 远程 HTTP/SSE 型 MCP Server 接入（**同时兼容 Streamable HTTP 与 SSE**） | 低 | 仅客户端 `fetch`/SSE，无进程生命周期管理 |
-| Phase 1 | 本地 stdio 型 MCP Server | 中 | Worker 进程生命周期（spawn/health/重启/回收） |
+| **Phase 0（✅ 已交付）** | 远程 HTTP/SSE 型 MCP Server 接入（**同时兼容 Streamable HTTP 与 SSE**） | 低 | 仅客户端 `fetch`/SSE，无进程生命周期管理 |
+| **Phase 1（✅ 已交付）** | 本地 stdio 型 MCP Server（子进程 JSON-RPC） | 中 | Worker 进程生命周期（spawn/shell:false/释放）；stdio 等同 RCE 需显式开关 |
 | Phase 2 | 安全模型加固 | 中 | 出网白名单、密钥 Vault、工具级阻塞审批门控 |
 | Phase 3 | 把 agent-platform 自身工具/知识库**暴露为 MCP Server** | 低 | 反向适配，供外部 MCP 客户端消费 |
 
-**建议本期只交付 Phase 0**，Phase 1~3 作为后续里程碑。理由：Phase 0 不引入新进程、不动 Worker 架构、密钥与现有 `ProviderConfig.apiKeyEnc` 范式一致，是「低风险验证闭环」的最佳起点。
+**Phase 0 / Phase 1 已交付**，Phase 2~3 作为后续里程碑。Phase 1 的进程生命周期采用「首次 use 时 spawn、常驻复用、服务端变更/下线/进程关闭时释放」策略（不做空闲回收，作为已知简化项）。
 
 ---
 
@@ -290,7 +290,7 @@ MCP 本质是「让 LLM 触发**对外网络请求**」，必须 day-1 设计，
 - **命名冲突（已定：强制前缀）**：前缀默认取 `sanitize(McpServer.name)`，始终施加，不允许空前缀逃逸；sync 时唯一校验，冲突降级该 Server。详见 §5.3。
 - **阻塞审批（已定：best-effort）**：Phase 0 保持 `tool.approval_required` 事件（不阻断），与现有原生写工具一致；真正「等审批再执行」的阻塞门控列入 Phase 2。
 - **传输选择（已定：同时兼容）**：Phase 0 同时支持 Streamable HTTP 与 SSE，按 `McpServer.transport` 选择实现路径。详见 §5.2。
-- **stdio（Phase 1）** 的最大坑是 Worker 进程生命周期——需决定「每个 Worker 进程常驻一批子进程」还是「按需 spawn + 空闲回收」，本期不解决。
+- **stdio（Phase 1 已交付）**：本地子进程 MCP Server。生命周期采用「首次使用 spawn、常驻复用、变更/下线/进程关闭释放」；`spawn(command, args, {shell:false})` 防止命令注入；默认关闭，须 `MCP_STDIO_ENABLED=true` 显式启用（等同 RCE 风险的 day-1 兜底）。空闲回收作为后续优化项。
 
 ## 12. 验收标准（Phase 0 Done）
 
@@ -303,4 +303,37 @@ MCP 本质是「让 LLM 触发**对外网络请求**」，必须 day-1 设计，
 
 ---
 
-> 评审结论（2026-08-25）：命名冲突=强制前缀；传输=同时兼容 SSE；审批=best-effort 事件（门控留 Phase 2）。方案已定稿，按 §10 清单进入 Phase 0 实现。
+## 13. Phase 1 实施记录（stdio 本地子进程，2026-08-25）
+
+### 13.1 新增/改动清单
+
+- **Prisma**：`McpServer` 模型新增 `command(String?)` / `args(String[] @default([]))` / `envEnc(String?)`，`url` 改为可选 `String?`；迁移 `20260825044914_add_mcp_stdio`。
+- **新增 `mcp-stdio-client.ts`**：`StdioMcpClient` 实现 `McpClient`。`spawn(command, args, {stdio:["pipe","pipe","pipe"], shell:false})`；stdout 按 `\n` 切分 NDJSON，按 `id` 关联响应；`notify` 无响应；`dispose()` 发 `SIGTERM`。
+- **`mcp-client.ts`**：`createMcpClient` 按 `transport` 分发——`stdio` 走 `StdioMcpClient`，`http`/`sse` 走既有 `McpClientImpl`（`url` 加 `!` 非空前置断言，因该类仅用于远程型）。
+- **`mcp-registry.service.ts`**：
+  - `buildIndex` 按 `transport` 构造客户端：stdio 解密 `envEnc` 注入子进程；远程型走 `url`+`headers`。
+  - 校验：`createServer`/`updateServer` 对 stdio 要求 `command` 必填、跳过 URL 校验；远程型要求 `url` 且 `assertSafeUrl`。
+  - **安全门控** `assertStdioEnabled()`：`process.env.MCP_STDIO_ENABLED !== "true"` 时拒绝创建/连接 stdio Server（返回 403 / 降级 lastError）。
+  - `onModuleDestroy` 释放全部客户端（含 stdio 子进程）；`buildIndex` 末尾释放已停用的 Server 客户端，防僵尸进程。
+  - `toView` 增加 `command`/`args`/`hasEnv`。
+- **`worker.module.ts`**：**修复 Phase 0 隐藏缺陷**——原本未导入 `McpModule`，导致 worker 进程 `getMcpRegistry()` 为 `null`，MCP 工具在真实 run 中根本不会被解析/执行。现已加入 `McpModule`，API 与 Worker 两个进程各自 bootstrap 独立 registry（各自 spawn 自己的子进程，彼此隔离）。
+- **DTO/前端**：`CreateMcpServerDto`/`UpdateMcpServerDto` 增 `command`/`args`/`env`，`transport` 枚举含 `stdio`；`api.ts` 类型与 `McpServersSettings.tsx` 按 transport 切换远程/本地表单（本地展示 command/args/env 输入）。
+- **测试**：`mcp-stdio-client.integration.test.ts`（真实 `node` 子进程跑通 initialize/listTools/callTool + 异常退出拒绝）；`mcp-registry.service.test.ts` 增 stdio 启用/未启用（降级）用例。
+
+### 13.2 验收（Phase 1 Done）
+
+- [x] 注册一个 stdio MCP Server（`MCP_STDIO_ENABLED=true`）后，`getToolRegistry` 能列出其工具（带强制前缀）。
+- [x] 专家勾选该工具后，run 中能真实 spawn 子进程并执行 `tools/call`。
+- [x] `MCP_STDIO_ENABLED` 关闭时，stdio Server 创建被拒、已注册者同步降级（不暴露工具）。
+- [x] 密钥（secret/headers/env）均 AES-256-GCM 加密存储，API 响应掩码。
+- [x] 子进程随 Worker/API 进程关闭而释放（无僵尸进程）。
+- [x] 全量测试 43 绿（含 18 个 MCP 用例）、`nest build` 与 `vite build` 通过。
+
+### 13.3 残留简化项
+
+- stdio 子进程**常驻复用、不做空闲回收**（与 SSE 长连接策略一致）；若 Server 数很大可后续加空闲超时回收。
+- 生产环境应将 stdio 限制在受信任 workspace / 管理员角色，避免任意命令执行面；当前仅靠 `MCP_STDIO_ENABLED` 全局开关。
+
+---
+
+> 评审结论（2026-08-25）：命名冲突=强制前缀；传输=同时兼容 SSE；审批=best-effort 事件（门控留 Phase 2）。方案已定稿，Phase 0 + Phase 1 均已实现并通过验证；Phase 2（阻塞审批/出网白名单）、Phase 3（暴露自身为 MCP Server）待后续推进。

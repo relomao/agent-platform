@@ -91,13 +91,22 @@ model McpServer {
   workspace   Workspace @relation(fields: [workspaceId], references: [id])
 
   name        String   // 展示名，如 "公司内部工单系统"
-  transport   String   @default("http") // http（Streamable HTTP）/ sse（旧式 SSE）
-  url         String   // 服务端地址；仅允许 https:// 或 http://localhost
+  // http（Streamable HTTP）/ sse（旧式 SSE）/ stdio（本地子进程）
+  transport   String   @default("http")
+  // 远程型(http/sse)：服务端地址，仅允许 https:// 或 http://localhost
+  // 本地型(stdio)：可为空，作为占位/说明
+  url         String?
+  // 本地型(stdio)：可执行命令（spawn 时 shell:false，args 数组传入，防注入）
+  command     String?
+  // 本地型(stdio)：命令行参数
+  args        String[] @default([])
   authType    String   @default("none") // none / bearer / header
   // 鉴权密钥：AES-256-GCM 加密后存储，绝不存明文；UI 只读时返回掩码
   secretsEnc  String?
-  // 静态请求头（如自定义鉴权），同样加密存储
+  // 静态请求头（如自定义鉴权），同样加密存储（远程型）
   headersEnc  String?
+  // 本地型(stdio)环境变量：AES-256-GCM 加密后存储（JSON 字符串），运行时解密注入子进程
+  envEnc      String?
 
   enabled     Boolean  @default(true)
   // 只读 hint：false = 该 Server 工具视为写操作，走高风险审批门控

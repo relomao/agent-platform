@@ -1,6 +1,6 @@
 import type { ToolDef, ToolExecResult } from "../chat/tools";
 
-export type McpTransport = "http" | "sse";
+export type McpTransport = "http" | "sse" | "stdio";
 export type McpAuthType = "none" | "bearer" | "header";
 
 /** MCP 协议返回的单个工具定义 */
@@ -25,8 +25,15 @@ export interface McpCallResult {
 
 export interface McpClientOptions {
   transport: McpTransport;
-  url: string;
-  /** 已解密的静态请求头（含鉴权头），由服务端在运行时注入 */
+  /** 远程型(http/sse)：服务端地址 */
+  url?: string;
+  /** 本地型(stdio)：可执行命令 */
+  command?: string;
+  /** 本地型(stdio)：命令行参数 */
+  args?: string[];
+  /** 本地型(stdio)：已解密的环境变量，运行时注入子进程 */
+  env?: Record<string, string>;
+  /** 远程型(http/sse)：已解密的静态请求头（含鉴权头），由服务端在运行时注入 */
   headers?: Record<string, string>;
   /** 单次 JSON-RPC 超时（ms） */
   timeoutMs?: number;

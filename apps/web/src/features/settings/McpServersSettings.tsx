@@ -11,6 +11,8 @@ function blankForm(): CreateMcpServerDto {
   return {
     name: "",
     url: "",
+    command: "",
+    args: [],
     transport: "http",
     authType: "none",
     secret: "",
@@ -20,6 +22,18 @@ function blankForm(): CreateMcpServerDto {
   };
 }
 
+/** 把 "k=v" 多行文本解析为对象（忽略空行/无 = 的行） */
+function parseEnv(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t || !t.includes("=")) continue;
+    const i = t.indexOf("=");
+    out[t.slice(0, i).trim()] = t.slice(i + 1).trim();
+  }
+  return out;
+}
+
 export function McpServersSettings() {
   const wsId = useStore((s) => s.workspaceId);
   const [servers, setServers] = useState<McpServerView[] | null>(null);
@@ -27,9 +41,13 @@ export function McpServersSettings() {
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<CreateMcpServerDto>(blankForm());
+  const [envText, setEnvText] = useState("");
+  const [argsText, setArgsText] = useState("");
   const [saving, setSaving] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  const isStdio = form.transport === "stdio";
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -55,6 +73,8 @@ export function McpServersSettings() {
   const openNew = () => {
     setEditingId(null);
     setForm(blankForm());
+    setEnvText("");
+    setArgsText("");
     setShowForm(true);
   };
 
@@ -62,7 +82,9 @@ export function McpServersSettings() {
     setEditingId(s.id);
     setForm({
       name: s.name,
-      url: s.url,
+      url: s.url ?? "",
+      command: s.command ?? "",
+      args: s.args ?? [],
       transport: s.transport,
       authType: s.authType,
       readOnlyHint: s.readOnlyHint,
@@ -70,6 +92,8 @@ export function McpServersSettings() {
       enabled: s.enabled,
       secret: "",
     });
+    setEnvText("");
+    setArgsText((s.args ?? []).join(" "));
     setShowForm(true);
   };
 
@@ -78,20 +102,42 @@ export function McpServersSettings() {
 
   const submit = async () => {
     if (!wsId) return;
-    if (!form.name?.trim() || !form.url?.trim()) {
-      flash("名称与 URL 必填");
+    if (!form.name?.trim()) {
+      flash("名称必填");
+      return;
+    }
+    if (isStdio) {
+      if (!form.command?.trim()) {
+        flash("stdio 模式必须提供命令");
+        return;
+      }
+    } else if (!form.url?.trim()) {
+      flash("远程模式必须提供服务地址 URL");
       return;
     }
     setSaving(true);
     try {
+      // 构建提交体：stdio 解析 args/env；远程填 url
+      const payload: CreateMcpServerDto = {
+        ...form,
+        args: isStdio ? argsText.split(/\s+/).filter(Boolean) : undefined,
+        env: isStdio && envText.trim() ? parseEnv(envText) : undefined,
+      };
       if (editingId) {
-        // 仅非空字段提交（密钥留空表示保留原值）
-        const dto: UpdateMcpServerDto = { ...form };
+        const dto: UpdateMcpServerDto = { ...payload };
         if (!dto.secret) delete dto.secret;
+        if (isStdio) {
+          // 远程型专有字段清空，避免误传
+          delete (dto as any).url;
+        } else {
+          delete (dto as any).command;
+          delete (dto as any).args;
+          delete (dto as any).env;
+        }
         await api.updateMcpServer(wsId, editingId, dto);
         flash("已更新");
       } else {
-        await api.createMcpServer(wsId, form as CreateMcpServerDto);
+        await api.createMcpServer(wsId, payload as CreateMcpServerDto);
         flash("已创建");
       }
       setShowForm(false);
@@ -161,47 +207,83 @@ export function McpServersSettings() {
                 <Input value={form.name ?? ""} onChange={(e) => set("name", e.target.value)} placeholder="如 公司内部工单" />
               </div>
               <div>
-                <Label>服务地址 URL *</Label>
-                <Input
-                  value={form.url ?? ""}
-                  onChange={(e) => set("url", e.target.value)}
-                  placeholder="https://host/mcp 或 https://host/sse"
-                />
-              </div>
-              <div>
                 <Label>传输协议</Label>
                 <select
                   className="w-full rounded-md border border-line bg-card px-3 py-2 text-sm text-zinc-100"
                   value={form.transport}
-                  onChange={(e) => set("transport", e.target.value as "http" | "sse")}
+                  onChange={(e) => set("transport", e.target.value as "http" | "sse" | "stdio")}
                 >
                   <option value="http">Streamable HTTP</option>
                   <option value="sse">SSE</option>
+                  <option value="stdio">本地进程 (stdio)</option>
                 </select>
               </div>
-              <div>
-                <Label>鉴权方式</Label>
-                <select
-                  className="w-full rounded-md border border-line bg-card px-3 py-2 text-sm text-zinc-100"
-                  value={form.authType}
-                  onChange={(e) => set("authType", e.target.value as "none" | "bearer" | "header")}
-                >
-                  <option value="none">无</option>
-                  <option value="bearer">Bearer Token</option>
-                  <option value="header">自定义请求头</option>
-                </select>
-              </div>
-              {(form.authType === "bearer" || form.authType === "header") && (
-                <div>
-                  <Label>{form.authType === "bearer" ? "Token（Bearer）" : "密钥（header 模式下作值）"}</Label>
-                  <Input
-                    type="password"
-                    value={form.secret ?? ""}
-                    onChange={(e) => set("secret", e.target.value)}
-                    placeholder={editingId ? "留空保留原值" : ""}
-                  />
-                </div>
+
+              {isStdio ? (
+                <>
+                  <div className="sm:col-span-2">
+                    <Label>命令 *（可执行文件，不含 shell）</Label>
+                    <Input
+                      value={form.command ?? ""}
+                      onChange={(e) => set("command", e.target.value)}
+                      placeholder="如 npx 或 /usr/local/bin/my-mcp-server"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <Label>参数（空格分隔，可选）</Label>
+                    <Input
+                      value={argsText}
+                      onChange={(e) => setArgsText(e.target.value)}
+                      placeholder="--port 3000 --foo bar"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <Label>环境变量（每行 KEY=VALUE，可选，加密存储）</Label>
+                    <textarea
+                      className="w-full rounded-md border border-line bg-card px-3 py-2 text-sm text-zinc-100"
+                      rows={3}
+                      value={envText}
+                      onChange={(e) => setEnvText(e.target.value)}
+                      placeholder={"API_KEY=xxx\nBASE_URL=https://..."}
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="sm:col-span-2">
+                    <Label>服务地址 URL *</Label>
+                    <Input
+                      value={form.url ?? ""}
+                      onChange={(e) => set("url", e.target.value)}
+                      placeholder="https://host/mcp 或 https://host/sse"
+                    />
+                  </div>
+                  <div>
+                    <Label>鉴权方式</Label>
+                    <select
+                      className="w-full rounded-md border border-line bg-card px-3 py-2 text-sm text-zinc-100"
+                      value={form.authType}
+                      onChange={(e) => set("authType", e.target.value as "none" | "bearer" | "header")}
+                    >
+                      <option value="none">无</option>
+                      <option value="bearer">Bearer Token</option>
+                      <option value="header">自定义请求头</option>
+                    </select>
+                  </div>
+                  {(form.authType === "bearer" || form.authType === "header") && (
+                    <div>
+                      <Label>{form.authType === "bearer" ? "Token（Bearer）" : "密钥（header 模式下作值）"}</Label>
+                      <Input
+                        type="password"
+                        value={form.secret ?? ""}
+                        onChange={(e) => set("secret", e.target.value)}
+                        placeholder={editingId ? "留空保留原值" : ""}
+                      />
+                    </div>
+                  )}
+                </>
               )}
+
               <div>
                 <Label>工具名前缀（可选）</Label>
                 <Input
@@ -257,6 +339,7 @@ export function McpServersSettings() {
                     <Badge variant={s.enabled ? "default" : "outline"}>{s.transport.toUpperCase()}</Badge>
                     {!s.readOnlyHint && <Badge className="bg-red-500/15 text-red-300">写型</Badge>}
                     {s.hasSecret && <Badge variant="secondary">已配置密钥</Badge>}
+                    {s.hasEnv && <Badge variant="secondary">已配置环境变量</Badge>}
                   </div>
                   <div className="flex gap-2">
                     <Button variant="ghost" className="h-8 px-2 py-1" onClick={() => sync(s.id)} disabled={syncingId === s.id}>
@@ -270,7 +353,9 @@ export function McpServersSettings() {
                     </Button>
                   </div>
                 </div>
-                <p className="text-xs text-zinc-500">{s.url}</p>
+                <p className="text-xs text-zinc-500">
+                  {s.transport === "stdio" ? s.command : s.url}
+                </p>
                 {s.lastError ? (
                   <p className="text-xs text-red-400">同步错误：{s.lastError}</p>
                 ) : (

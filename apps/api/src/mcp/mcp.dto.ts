@@ -1,15 +1,28 @@
-import { IsBoolean, IsEnum, IsOptional, IsString } from "class-validator";
+import { IsArray, IsBoolean, IsEnum, IsOptional, IsString } from "class-validator";
 
 export class CreateMcpServerDto {
   @IsString()
   name!: string;
 
   @IsOptional()
-  @IsEnum(["http", "sse"])
-  transport?: "http" | "sse";
+  @IsEnum(["http", "sse", "stdio"])
+  transport?: "http" | "sse" | "stdio";
 
+  /** 远程型(http/sse)必填；stdio 可空 */
+  @IsOptional()
   @IsString()
-  url!: string;
+  url?: string;
+
+  /** 本地型(stdio)必填：可执行命令 */
+  @IsOptional()
+  @IsString()
+  command?: string;
+
+  /** 本地型(stdio)参数 */
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  args?: string[];
 
   @IsOptional()
   @IsEnum(["none", "bearer", "header"])
@@ -20,9 +33,13 @@ export class CreateMcpServerDto {
   @IsString()
   secret?: string;
 
-  /** 自定义静态请求头（如 header 鉴权），以对象传入，服务端加密存储 */
+  /** 远程型静态请求头（如 header 鉴权），以对象传入，服务端加密存储 */
   @IsOptional()
   headers?: Record<string, string>;
+
+  /** 本地型(stdio)环境变量，以对象传入，服务端加密存储 */
+  @IsOptional()
+  env?: Record<string, string>;
 
   @IsOptional()
   @IsBoolean()
@@ -45,12 +62,21 @@ export class UpdateMcpServerDto {
   name?: string;
 
   @IsOptional()
-  @IsEnum(["http", "sse"])
-  transport?: "http" | "sse";
+  @IsEnum(["http", "sse", "stdio"])
+  transport?: "http" | "sse" | "stdio";
 
   @IsOptional()
   @IsString()
   url?: string;
+
+  @IsOptional()
+  @IsString()
+  command?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  args?: string[];
 
   @IsOptional()
   @IsEnum(["none", "bearer", "header"])
@@ -62,6 +88,9 @@ export class UpdateMcpServerDto {
 
   @IsOptional()
   headers?: Record<string, string>;
+
+  @IsOptional()
+  env?: Record<string, string>;
 
   @IsOptional()
   @IsBoolean()

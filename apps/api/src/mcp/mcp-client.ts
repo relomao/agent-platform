@@ -1,4 +1,5 @@
 import type { McpCallResult, McpClient, McpClientOptions, McpTool } from "./mcp.types";
+import { StdioMcpClient } from "./mcp-stdio-client";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const PROTOCOL_VERSION = "2024-11-05";
@@ -141,7 +142,7 @@ export class McpClientImpl implements McpClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
-      const res = await fetch(this.opts.url, {
+      const res = await fetch(this.opts.url!, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -168,7 +169,7 @@ export class McpClientImpl implements McpClient {
       Accept: "text/event-stream",
       ...(this.opts.headers || {}),
     };
-    const res = await fetch(this.opts.url, { method: "GET", headers });
+    const res = await fetch(this.opts.url!, { method: "GET", headers });
     if (!res.ok || !res.body) throw new Error(`SSE 连接失败: HTTP ${res.status}`);
     this.sseReader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -272,5 +273,13 @@ export class McpClientImpl implements McpClient {
 }
 
 export function createMcpClient(opts: McpClientOptions): McpClient {
+  if (opts.transport === "stdio") {
+    return new StdioMcpClient({
+      command: opts.command ?? "",
+      args: opts.args ?? [],
+      env: opts.env,
+      timeoutMs: opts.timeoutMs,
+    });
+  }
   return new McpClientImpl(opts);
 }

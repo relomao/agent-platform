@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
-// createMcpClient 按 url 返回预设的假客户端（在 mock 工厂内引用，需用 vi.hoisted 提升）
+// createMcpClient 按 url（远程型）或 transport::command（本地型）返回预设的假客户端
 const { fakeClients } = vi.hoisted(() => ({ fakeClients: new Map<string, any>() }));
 
 vi.mock("./mcp-client", () => ({
-  createMcpClient: (opts: any) => fakeClients.get(opts.url),
+  createMcpClient: (opts: any) =>
+    fakeClients.get(opts.url) ?? fakeClients.get(`${opts.transport}::${opts.url || opts.command}`),
 }));
 
 import { McpRegistryService } from "./mcp-registry.service";
@@ -83,5 +84,32 @@ describe("McpRegistryService", () => {
     expect(await svc.isHighRiskMcpTool("ws1", "writable__create")).toBe(true);
     expect(await svc.isHighRiskMcpTool("ws1", "readonly__list")).toBe(false);
     expect(await svc.isHighRiskMcpTool("ws1", "nonexistent")).toBe(false);
+  });
+
+  it("stdio 服务器：MCP_STDIO_ENABLED=true 时正常暴露工具（强制前缀）", async () => {
+    const prev = process.env.MCP_STDIO_ENABLED;
+    process.env.MCP_STDIO_ENABLED = "true";
+    fakeClients.clear();
+    const servers = [base({ id: "s1", name: "Local", transport: "stdio", command: "mycli", url: null })];
+    fakeClients.set("stdio::mycli", fakeClient([{ name: "run", description: "", inputSchema: {} }]));
+    const svc = new McpRegistryService(makePrisma(servers));
+    const names = (await svc.getMcpToolDefs("ws1")).map((d) => d.name);
+    expect(names).toEqual(["local__run"]);
+    if (prev === undefined) delete process.env.MCP_STDIO_ENABLED;
+    else process.env.MCP_STDIO_ENABLED = prev;
+  });
+
+  it("stdio 服务器：未启用 MCP_STDIO_ENABLED 时降级（不暴露工具，记录 lastError）", async () => {
+    const prev = process.env.MCP_STDIO_ENABLED;
+    delete process.env.MCP_STDIO_ENABLED;
+    fakeClients.clear();
+    const servers = [base({ id: "s1", name: "Local", transport: "stdio", command: "mycli", url: null })];
+    // 即便存在假客户端，网关也应在 assertStdioEnabled 阶段拦截，不会真正连接
+    fakeClients.set("stdio::mycli", fakeClient([{ name: "run", description: "", inputSchema: {} }]));
+    const svc = new McpRegistryService(makePrisma(servers));
+    const defs = await svc.getMcpToolDefs("ws1");
+    expect(defs.length).toBe(0);
+    if (prev === undefined) delete process.env.MCP_STDIO_ENABLED;
+    else process.env.MCP_STDIO_ENABLED = prev;
   });
 });

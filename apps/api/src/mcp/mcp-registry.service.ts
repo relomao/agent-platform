@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { ApiException } from "@agent-platform/core";
 import { decryptSecret, encryptSecret } from "@agent-platform/core";
 import { PrismaService } from "../prisma/prisma.service";
@@ -18,11 +18,20 @@ const RESERVED_TOOL_NAMES = new Set(TOOL_DEFINITIONS.map((d) => d.function.name)
 
 export interface McpServerInput {
   name: string;
-  transport?: "http" | "sse";
-  url: string;
+  transport?: "http" | "sse" | "stdio";
+  /** 远程型(http/sse)必填；stdio 可为空 */
+  url?: string;
+  /** 本地型(stdio)必填：可执行命令 */
+  command?: string;
+  /** 本地型(stdio)参数 */
+  args?: string[];
   authType?: "none" | "bearer" | "header";
+  /** 明文密钥（仅入站，服务端加密存储） */
   secret?: string;
+  /** 远程型静态请求头，以对象传入，服务端加密存储 */
   headers?: Record<string, string>;
+  /** 本地型(stdio)环境变量，以对象传入，服务端加密存储 */
+  env?: Record<string, string>;
   enabled?: boolean;
   readOnlyHint?: boolean;
   toolNamePrefix?: string;
@@ -32,13 +41,16 @@ export interface McpServerView {
   id: string;
   name: string;
   transport: string;
-  url: string;
+  url: string | null;
+  command: string | null;
+  args: string[] | null;
   authType: string;
   enabled: boolean;
   readOnlyHint: boolean;
   toolNamePrefix: string | null;
   hasSecret: boolean;
   hasHeaders: boolean;
+  hasEnv: boolean;
   lastSyncAt: Date | null;
   lastError: string | null;
   createdAt: Date;
@@ -46,7 +58,7 @@ export interface McpServerView {
 }
 
 @Injectable()
-export class McpRegistryService implements OnModuleInit {
+export class McpRegistryService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(McpRegistryService.name);
   /** workspaceId → 已构建的工具索引（带 TTL） */
   private caches = new Map<string, { index: Map<string, McpIndexEntry>; at: number }>();
@@ -62,6 +74,11 @@ export class McpRegistryService implements OnModuleInit {
     setMcpRegistry(this);
   }
 
+  /** 进程关闭时释放全部客户端（含 stdio 子进程），避免僵尸进程 */
+  onModuleDestroy() {
+    for (const id of [...this.clients.keys()]) this.disposeClient(id);
+  }
+
   // ---------------------------------------------------------------- CRUD
 
   async listServers(workspaceId: string): Promise<McpServerView[]> {
@@ -73,7 +90,19 @@ export class McpRegistryService implements OnModuleInit {
   }
 
   async createServer(workspaceId: string, dto: McpServerInput): Promise<McpServerView> {
-    this.assertSafeUrl(dto.url);
+    const transport = dto.transport ?? "http";
+    if (transport === "stdio") {
+      // 本地型：需显式启用 + 命令必填；不做 URL 校验
+      this.assertStdioEnabled();
+      if (!dto.command || !dto.command.trim()) {
+        throw new ApiException("VALIDATION_ERROR", "stdio 型 MCP Server 必须提供 command", 400);
+      }
+    } else {
+      // 远程型：URL 必填且须为 https / 本地 http
+      if (!dto.url) throw new ApiException("VALIDATION_ERROR", "远程型 MCP Server 必须提供 url", 400);
+      this.assertSafeUrl(dto.url);
+    }
+
     const clash = await this.prisma.mcpServer.findUnique({
       where: { workspaceId_name: { workspaceId, name: dto.name } },
     });
@@ -82,8 +111,10 @@ export class McpRegistryService implements OnModuleInit {
     const data: any = {
       workspaceId,
       name: dto.name,
-      transport: dto.transport ?? "http",
-      url: dto.url,
+      transport,
+      url: dto.url || null,
+      command: dto.command?.trim() || null,
+      args: dto.args && dto.args.length ? dto.args : [],
       authType: dto.authType ?? "none",
       enabled: dto.enabled ?? true,
       readOnlyHint: dto.readOnlyHint ?? false,
@@ -91,6 +122,7 @@ export class McpRegistryService implements OnModuleInit {
     };
     if (dto.secret) data.secretsEnc = encryptSecret(dto.secret.trim(), this.encKey());
     if (dto.headers) data.headersEnc = encryptSecret(JSON.stringify(dto.headers), this.encKey());
+    if (dto.env) data.envEnc = encryptSecret(JSON.stringify(dto.env), this.encKey());
 
     const created = await this.prisma.mcpServer.create({ data });
     this.caches.delete(workspaceId);
@@ -99,20 +131,35 @@ export class McpRegistryService implements OnModuleInit {
 
   async updateServer(workspaceId: string, id: string, dto: Partial<McpServerInput>): Promise<McpServerView> {
     await this.assertOwned(workspaceId, id);
-    if (dto.url) this.assertSafeUrl(dto.url);
     const existing = await this.prisma.mcpServer.findUnique({ where: { id } });
+    const nextTransport = dto.transport ?? existing?.transport;
+
+    // 传输切换时的约束校验
+    if (nextTransport === "stdio") {
+      this.assertStdioEnabled();
+      // 若既没传 command，DB 里也没有，则拒绝
+      const cmd = dto.command?.trim() ?? existing?.command;
+      if (!cmd) throw new ApiException("VALIDATION_ERROR", "stdio 型 MCP Server 必须提供 command", 400);
+    } else {
+      const nextUrl = dto.url ?? existing?.url;
+      if (!nextUrl) throw new ApiException("VALIDATION_ERROR", "远程型 MCP Server 必须提供 url", 400);
+      if (dto.url) this.assertSafeUrl(dto.url);
+    }
 
     const data: any = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.transport !== undefined) data.transport = dto.transport;
-    if (dto.url !== undefined) data.url = dto.url;
+    if (dto.url !== undefined) data.url = dto.url || null;
+    if (dto.command !== undefined) data.command = dto.command.trim() || null;
+    if (dto.args !== undefined) data.args = dto.args && dto.args.length ? dto.args : [];
     if (dto.authType !== undefined) data.authType = dto.authType;
     if (dto.enabled !== undefined) data.enabled = dto.enabled;
     if (dto.readOnlyHint !== undefined) data.readOnlyHint = dto.readOnlyHint;
     if (dto.toolNamePrefix !== undefined) data.toolNamePrefix = dto.toolNamePrefix || null;
-    // 密钥仅在本次提供非空时才更新（留空保留原值）
+    // 密钥/请求头/环境变量 仅在本次提供非空时才更新（留空保留原值）
     if (dto.secret && dto.secret.trim()) data.secretsEnc = encryptSecret(dto.secret.trim(), this.encKey());
     if (dto.headers) data.headersEnc = encryptSecret(JSON.stringify(dto.headers), this.encKey());
+    if (dto.env) data.envEnc = encryptSecret(JSON.stringify(dto.env), this.encKey());
 
     // 改名冲突检查
     if (dto.name && dto.name !== existing?.name) {
@@ -216,12 +263,26 @@ export class McpRegistryService implements OnModuleInit {
       const prefix = sanitizePrefix(s.toolNamePrefix || s.name) || `srv_${s.id.slice(0, 8)}`;
       let client = this.clients.get(s.id);
       if (!client) {
-        client = createMcpClient({
-          transport: (s.transport as "http" | "sse") || "http",
-          url: s.url,
-          headers: this.resolveHeaders(s),
-          timeoutMs: CLIENT_TIMEOUT_MS,
-        });
+        if (s.transport === "stdio") {
+          // 本地型：需显式启用；解密 envEnc 注入子进程
+          this.assertStdioEnabled();
+          if (!s.command) throw new Error("stdio Server 缺少 command");
+          const env = s.envEnc ? this.decryptJson(s.envEnc) : undefined;
+          client = createMcpClient({
+            transport: "stdio",
+            command: s.command,
+            args: s.args ?? [],
+            env,
+            timeoutMs: CLIENT_TIMEOUT_MS,
+          });
+        } else {
+          client = createMcpClient({
+            transport: (s.transport as "http" | "sse") || "http",
+            url: s.url ?? "",
+            headers: this.resolveHeaders(s),
+            timeoutMs: CLIENT_TIMEOUT_MS,
+          });
+        }
         this.clients.set(s.id, client);
       }
 
@@ -267,6 +328,13 @@ export class McpRegistryService implements OnModuleInit {
         this.disposeClient(s.id);
       }
     }
+
+    // 释放已不再启用（或已被删除）的 Server 客户端（含 stdio 子进程），避免僵尸进程
+    const enabledIds = new Set(servers.map((s) => s.id));
+    for (const cid of [...this.clients.keys()]) {
+      if (!enabledIds.has(cid)) this.disposeClient(cid);
+    }
+
     return index;
   }
 
@@ -309,6 +377,35 @@ export class McpRegistryService implements OnModuleInit {
     if (!safe) throw new ApiException("VALIDATION_ERROR", "MCP Server URL 必须为 https 或本地 http", 400);
   }
 
+  /**
+   * stdio 本地进程等价于在宿主上执行任意命令（RCE 级别风险）。
+   * 默认关闭，必须由运维显式设置环境变量 MCP_STDIO_ENABLED=true 才允许创建/连接，
+   * 且建议仅对受信任的 workspace / 管理员角色开放。这是 day-1 安全兜底。
+   */
+  private stdioEnabled(): boolean {
+    return process.env.MCP_STDIO_ENABLED === "true";
+  }
+
+  private assertStdioEnabled(): void {
+    if (!this.stdioEnabled()) {
+      throw new ApiException(
+        "FORBIDDEN",
+        "stdio 型 MCP Server 未启用（需设置环境变量 MCP_STDIO_ENABLED=true）",
+        403,
+      );
+    }
+  }
+
+  /** 解密 envEnc（JSON 字符串）为对象；解密失败返回 undefined */
+  private decryptJson(enc: string): Record<string, string> | undefined {
+    try {
+      const obj = JSON.parse(decryptSecret(enc, this.encKey()));
+      return obj && typeof obj === "object" ? (obj as Record<string, string>) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private encKey(): string {
     const k = process.env.ENCRYPTION_KEY;
     if (!k) throw new ApiException("INTERNAL", "缺少 ENCRYPTION_KEY 环境变量", 500);
@@ -338,12 +435,15 @@ export class McpRegistryService implements OnModuleInit {
       name: s.name,
       transport: s.transport,
       url: s.url,
+      command: s.command,
+      args: s.args,
       authType: s.authType,
       enabled: s.enabled,
       readOnlyHint: s.readOnlyHint,
       toolNamePrefix: s.toolNamePrefix,
       hasSecret: !!s.secretsEnc,
       hasHeaders: !!s.headersEnc,
+      hasEnv: !!s.envEnc,
       lastSyncAt: s.lastSyncAt,
       lastError: s.lastError,
       createdAt: s.createdAt,
