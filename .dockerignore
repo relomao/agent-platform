@@ -1,0 +1,20 @@
+# 构建上下文排除项：避免把宿主机的依赖/产物/密钥拷进镜像
+.git
+**/.git
+node_modules
+**/node_modules
+dist
+**/dist
+*.log
+.env
+.env.*
+.env.example
+coverage
+**/*.test.ts
+**/*.spec.ts
+**/test/
+.github
+Dockerfile
+.dockerignore
+README.md
+**/*.md

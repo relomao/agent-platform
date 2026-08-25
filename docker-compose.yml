@@ -1,4 +1,5 @@
 version: "3.9"
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -29,6 +30,52 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  # 一次性迁移：先建表/对齐结构，成功后才允许 api / worker 启动
+  migrate:
+    build: .
+    environment:
+      ROLE: migrate
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/agent_platform
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # API 进程（HTTP + SSE）
+  api:
+    build: .
+    environment:
+      ROLE: api
+      API_PORT: 3001
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/agent_platform
+      # 以下为本地开发默认值；生产请在 .env 中提供，并通过 compose 变量覆盖：
+      #   JWT_SECRET / ENCRYPTION_KEY 会被 ${VAR:-default} 读取 .env 中的同名变量
+      JWT_SECRET: "${JWT_SECRET:-change-me-in-production-please-use-a-long-random-string}"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Worker 进程（消费 RunJob 队列、执行 LangGraph 图）
+  worker:
+    build: .
+    environment:
+      ROLE: worker
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/agent_platform
+      JWT_SECRET: "${JWT_SECRET:-change-me-in-production-please-use-a-long-random-string}"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
 
 volumes:
   pgdata:

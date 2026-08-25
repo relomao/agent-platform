@@ -1,9 +1,9 @@
 # Agent Orchestrator — 企业级多 Agent 编排平台
 
 > **当前状态：v0.1 — 功能完整的本地可运行 MVP**
-> 核心闭环（多 Agent 编排 + 流式 + 多套模型配置 + 人工审批 + 回归测试）已全部打通并验证；距「可上线生产」仍有版本控制、迁移管理、部署、可观测性等工程化缺口（见文末「完成度评估」）。
+> 核心闭环（多 Agent 编排 + 流式 + 多套模型配置 + 人工审批 + MCP 工具接入 + 工具级阻塞审批 + 回归测试）已全部打通并验证；距「可上线生产」仍有版本控制、迁移管理、部署、可观测性等工程化缺口（见文末「完成度评估」）。
 
-基于 `NestJS（API）+ LangGraph.js（Worker）+ React（Web）+ PostgreSQL` 的企业级多 Agent 编排平台：支持**流式对话**、**Tool Calling**、**内置轻量 RAG 知识库**、**多套命名模型 Provider 配置（Agent 级绑定）** 与**人工审批门禁**。
+基于 `NestJS（API）+ LangGraph.js（Worker）+ React（Web）+ PostgreSQL` 的企业级多 Agent 编排平台：支持**流式对话**、**Tool Calling**、**内置轻量 RAG 知识库**、**多套命名模型 Provider 配置（Agent 级绑定）**、**人工审批门禁**，以及接入**外部 MCP Server（HTTP / SSE / stdio）** 作为工具来源，并对高风险工具执行**工具级阻塞审批**与**出网白名单**收敛。
 
 ---
 
@@ -67,6 +67,7 @@ agent-platform/
 │   ├── api/          NestJS 后端（Auth / Workspace / ProviderConfig /
 │   │                 │           Agents / Settings / Chat / Worker 源码）
 │   │   └── src/worker/   真实 Worker 实现（LangGraph），构建为 dist/worker/main.worker.js
+│   │   └── src/mcp/      外部 MCP Server 接入（registry / client / adapter / 工具审批门控）
 │   └── worker/       ⚠️ 历史遗留占位目录（原 BullMQ 方案），**当前未使用**，可删除
 ├── packages/
 │   └── core/         前后端共享：Provider 预设 / 优先级解析 / Zod / AES / SSE 事件
@@ -102,9 +103,9 @@ cp .env.example apps/api/.env
 # 3. 启动中间件（Postgres + Redis）
 docker compose up -d
 
-# 4. 初始化数据库（生成 Client + 同步表结构 + 写入演示数据）
+# 4. 初始化数据库（生成 Client + 应用迁移 + 写入演示数据）
 pnpm --filter @agent-platform/api db:generate
-pnpm --filter @agent-platform/api db:push
+pnpm --filter @agent-platform/api db:deploy
 pnpm --filter @agent-platform/api seed
 
 # 5. 构建并启动（三个终端）
@@ -120,7 +121,7 @@ pnpm --filter @agent-platform/web dev
 - **Web** → http://localhost:5173
 - **API** → http://localhost:3001 （全局前缀 `/api`）
 - 演示账号（seed 创建）：`demo@agent.dev` / `agent123456`
-- 演示工作空间 id：`cmso4bwh80003nwtfju8zpt87`
+- 演示工作空间 id：`seed` 后在终端输出（形如 `cxxx`，每次随机生成，**请以实际输出为准**）
 
 > 💡 **开发模式**：也可用 `pnpm dev`（Turborepo 并行跑 `api dev` + `web dev`）。但 **Worker 仍需单独启动**：`pnpm --filter @agent-platform/api worker`（或 `node apps/api/dist/worker/main.worker.js`）。API 与 Worker 是两个进程，缺一不可，否则 Run 会被创建但永远不被执行。
 
@@ -161,11 +162,19 @@ pnpm --filter @agent-platform/web dev
 
 前端创建 Run 后，若返回 `waitingApproval: true`，需提示用户审批；审批通过事件经 SSE 推送给前端，Worker 随即开始执行。
 
+### 5.1 工具级阻塞审批（高风险工具）
+
+除 Run 级审批外，平台对**高风险工具**执行**工具级阻塞审批门控**（Phase 2 实现）：
+
+- **判定**：MCP 写型工具（`readOnlyHint=false`）或 HTTP 非 GET 类工具视为高风险。
+- **流程**：工具执行前写入 `ToolApproval(PENDING)` 并挂起 Run（`WAITING_HUMAN`），经 SSE 推送 `tool.approval_required`（带 `approvalId`）；在 `/settings/mcp` 工具审批面板（或 `POST /api/workspaces/:workspaceId/runs/:id/tool-approvals/:approvalId/decide`）决策后，Worker 恢复执行——通过=真实执行，拒绝=标记 `tool.failed(kind:"rejected")`。
+- **出网收敛**：MCP Server 注册 URL 受 `MCP_EGRESS_ALLOWLIST` 白名单约束（见 §8）。
+
 ---
 
 ## 6. API 参考
 
-> 所有路径均带全局前缀 `/api`。以下 `:workspaceId` 示例值 `cmso4bwh80003nwtfju8zpt87`。鉴权：`Authorization: Bearer <accessToken>`。
+> 所有路径均带全局前缀 `/api`。以下 `:workspaceId` 取 `seed` 实际输出的工作空间 id（见 §3.2 第 5 步终端日志）。鉴权：`Authorization: Bearer <accessToken>`。
 
 ### 6.1 认证 `/api/auth`
 | 方法 | 路径 | 说明 |
@@ -231,6 +240,20 @@ pnpm --filter @agent-platform/web dev
 | --- | --- | --- |
 | GET | `/api/workspaces/:workspaceId/sessions/:sessionId/messages` | 某会话的消息历史 |
 
+### 6.9 MCP Server 接入 `/api/workspaces/:workspaceId/mcp/servers`
+
+将外部 MCP Server 接入为 Agent 可用工具（workspace 隔离，密钥 Vault 加密；详见 §5.1 工具级审批）。工具以同结构自动出现在 Agent 编排页工具清单，前端无需改 schema。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/workspaces/:workspaceId/mcp/servers` | 列出本空间全部 MCP Server（不含密钥明文） |
+| POST | `/api/workspaces/:workspaceId/mcp/servers` | 创建（transport: `http` / `sse` / `stdio`） |
+| PUT | `/api/workspaces/:workspaceId/mcp/servers/:id` | 更新配置 |
+| DELETE | `/api/workspaces/:workspaceId/mcp/servers/:id` | 删除 |
+| POST | `/api/workspaces/:workspaceId/mcp/servers/:id/sync` | 手动触发 `tools/list` 同步 |
+| GET | `/api/workspaces/:workspaceId/runs/:id/tool-approvals` | 某 Run 的工具审批列表 |
+| POST | `/api/workspaces/:workspaceId/runs/:id/tool-approvals/:approvalId/decide` | 决策（approve / reject） |
+
 ### SSE 事件类型（`run.started` / `agent.routed` / `agent.message` / `tool.called` / `retrieval.result` / `human.approval_required` / `run.completed` / `run.failed` 等）
 由 `packages/core` 统一类型定义，前端 `run.started` 后持续接收，直到 `run.completed` / `run.failed`。
 
@@ -247,11 +270,19 @@ pnpm --filter @agent-platform/web dev
 
 ```bash
 cd apps/api
-WS_ID=cmso4bwh80003nwtfju8zpt87 node test/regression.mjs
+WS_ID=<seed 输出的 workspaceId> node test/regression.mjs
 # 或：pnpm test:regression
 ```
 
 退出码非 0 即存在失败项（CI 友好）。测试结束会自动还原审批策略、Agent 绑定与新增的配置集，**零残留**。
+
+此外，`apps/api` 还内置 **vitest 单元 / 集成测试套件**（覆盖 MCP 客户端、registry、工具审批 `ApprovalService`、agent-graph 的 `interrupt`/`resume` 等），运行：
+
+```bash
+pnpm --filter @agent-platform/api test
+```
+
+当前约 52 项断言全绿，CI 友好。
 
 ---
 
@@ -266,6 +297,8 @@ WS_ID=cmso4bwh80003nwtfju8zpt87 node test/regression.mjs
 | `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | `.env` 只读回退配置（页面未填写时生效） |
 | `API_PORT` | API 端口（默认 3001） |
 | `WEB_PORT` | Web 端口（默认 5173，仅 `pnpm dev` 用） |
+| `MCP_EGRESS_ALLOWLIST` | 出网白名单（逗号分隔 host 列表，支持 `*.example.com` 通配）；为空=不限制，非空=拒绝一切未列明 host（含 localhost 需显式列明） |
+| `MCP_STDIO_ENABLED` | 是否允许接入 stdio 型（本地子进程）MCP Server；默认 `false`（等同 RCE 风险，仅受信任环境开启） |
 
 ---
 
@@ -279,8 +312,10 @@ WS_ID=cmso4bwh80003nwtfju8zpt87 node test/regression.mjs
 - 生产化进程模型：API 入队（Postgres `SKIP LOCKED`）+ 独立 Worker 消费执行。
 - 多套命名模型配置 + 激活集 + Agent 绑定（四级回退），含级联解绑/重命名同步。
 - 人工审批门禁（`auto` / `required` / `manual`）。
-- 设置后端 + 前端页：成本 / 审批 / 通知 / Provider 多集管理 / Agent 绑定选择器。
-- 回归测试（23 项断言全通过，自清理）。
+- MCP Server 接入（Phase 0/1/2）：HTTP / SSE / stdio 三类传输，workspace 隔离，密钥 Vault（AES-256-GCM）加密落库；工具以同结构自动出现在 Agent 工具清单，前端零改 schema。
+- 工具级阻塞审批门控（Phase 2）：高风险工具 `ToolApproval` 挂起 + 人工决策 + Worker 恢复执行；出网白名单 `MCP_EGRESS_ALLOWLIST` 收敛 Server 注册 URL。
+- 设置后端 + 前端页：成本 / 审批 / 通知 / Provider 多集管理 / Agent 绑定选择器 / **MCP 服务器管理**。
+- 回归测试（23 项断言全通过，自清理）+ vitest 套件（约 52 项，含 MCP / 工具审批）。
 - 前后端构建（`nest build` / `vite build`）通过。
 
 ### ✅ 已收敛（本轮完成）
@@ -297,6 +332,9 @@ WS_ID=cmso4bwh80003nwtfju8zpt87 node test/regression.mjs
 ---
 
 ## 10. 路线图（建议顺序）
+
+> **MCP 进展**：Phase 0/1/2（远程 HTTP/SSE + 本地 stdio + 工具级阻塞审批 + 出网白名单）已完成；**Phase 3（将平台自身暴露为 MCP Server）暂缓**，暂不实现。
+
 1. 删除 `apps/worker` 遗留目录；为 Worker 补一个独立启动脚本 / Dockerfile。
 2. 前端浏览器 E2E + Agent 绑定名校验。
 3. RBAC / 审计 / 成本硬限额 / 限流 / 可观测性。
@@ -306,4 +344,43 @@ WS_ID=cmso4bwh80003nwtfju8zpt87 node test/regression.mjs
 
 ## 11. 许可证
 
-私有项目，未开源（无 LICENSE 文件）。如需对外发布请先补充许可证与合规审查。
+本项目以 **MIT License** 开源，详见仓库根目录 `LICENSE` 文件（Copyright © 2026 relomao）。
+
+- 可自由使用、修改、分发、商用，须保留版权声明与许可声明。
+- 软件按「现状」提供，不提供担保。
+- 自托管部署请注意：`.env` 中的 `ENCRYPTION_KEY` / `JWT_SECRET` / Provider API Key 均属机密，切勿提交入库或泄露（`.env` 已被 `.gitignore` 排除）。
+
+---
+
+## 12. 容器部署（API / Worker）
+
+Worker 与 API 共用**同一镜像**，靠 `ROLE` 环境变量由 `apps/api/scripts/entrypoint.sh` 切换启动哪类进程。
+
+### 构建镜像
+```bash
+docker build -t agent-platform .
+```
+
+### 单独运行
+```bash
+# API（HTTP + SSE，监听 3001）
+docker run -e ROLE=api -p 3001:3001 \
+  -e DATABASE_URL=postgresql://user:pass@host:5432/db \
+  agent-platform
+
+# Worker（消费 RunJob 队列、执行 LangGraph 图）
+docker run -e ROLE=worker \
+  -e DATABASE_URL=postgresql://user:pass@host:5432/db \
+  agent-platform
+```
+
+### 一键编排（docker compose）
+`docker-compose.yml` 已包含 `postgres`（pgvector）、`redis`、`migrate`（一次性迁移）、`api`、`worker` 五个服务：
+```bash
+docker compose up -d --build
+```
+- `migrate` 服务先跑 `prisma migrate deploy`，成功后才放行 `api` / `worker`（依赖条件 `service_completed_successfully`）。
+- 容器内 `DATABASE_URL` 固定指向 `postgres:5432`；宿主机通过 `5433` 访问。
+- 生产请在仓库根 `.env` 中设置 `JWT_SECRET` / `ENCRYPTION_KEY`，compose 以 `${VAR:-默认值}` 读取并覆盖内置开发默认值。
+
+> 备注：本仓库根目录仍存在旧版 `apps/worker`（BullMQ 占位）遗留目录，已被弃用但未删除；真实 Worker 实现位于 `apps/api/src/worker`。如不再需要可手动删除该目录。
