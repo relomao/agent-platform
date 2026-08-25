@@ -55,7 +55,7 @@ export type AgentStreamEvent =
       runId: string;
       tool: string;
       error: string;
-      kind: "timeout" | "error";
+      kind: "timeout" | "error" | "rejected";
       retriable: boolean;
       // 失败原因标记（超时场景含 "timeout" 字串，便于前端识别）
       reason?: string;
@@ -81,6 +81,8 @@ export type AgentStreamEvent =
       estCostUsd?: number;
       // 触发策略（如 "高风险工具" / "成本超阈值"）
       policy?: string;
+      // 对应的 ToolApproval 记录 id（前端据此调用决策接口），Phase 2 新增
+      approvalId?: string;
     }
   // #9 成本护栏：达到月度 / 单轮预算阈值前的预警（如 80%）
   | {

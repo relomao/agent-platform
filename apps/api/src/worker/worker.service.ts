@@ -104,6 +104,9 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
         history,
       });
 
+      // Phase 2：若运行因工具级审批挂起（WAITING_HUMAN），轮询人工决策并恢复执行
+      await this.waitForApprovalAndResume(runId);
+
       const finalRun = await this.prisma.agentRun.findUnique({
         where: { id: runId },
         select: { status: true, errorMessage: true },
@@ -129,5 +132,49 @@ export class WorkerService implements OnApplicationBootstrap, OnApplicationShutd
       await this.notifier.send(run.workspaceId, "run.failed", { runId, error: message }).catch(() => {});
       await this.jobs.fail(runId, message);
     }
+  }
+
+  /**
+   * Phase 2 工具级审批恢复：运行因高风险工具挂起（状态 WAITING_HUMAN）后，
+   * 轮询 ToolApproval 表直到出现人工决策（APPROVED/REJECTED），再用 `graph.resume` 恢复图的执行。
+   * 若恢复后再次遇到未决策的高风险工具，会再次挂起，循环继续；超时才放弃并标记 FAILED。
+   */
+  private async waitForApprovalAndResume(runId: string): Promise<void> {
+    const POLL_INTERVAL_MS = 1000;
+    const TIMEOUT_MS = 15 * 60 * 1000;
+    let safety = 0;
+    while (safety++ < 50) {
+      const r = await this.prisma.agentRun.findUnique({ where: { id: runId }, select: { status: true } });
+      if (!r || r.status !== "WAITING_HUMAN") return; // 已恢复为 RUNNING/COMPLETED 或终态
+      const decided = await this.pollToolDecision(runId, POLL_INTERVAL_MS, TIMEOUT_MS);
+      if (!decided) {
+        await this.prisma.agentRun
+          .update({ where: { id: runId }, data: { status: "FAILED", errorMessage: "工具审批超时未决", finishedAt: new Date() } })
+          .catch(() => {});
+        await this.runEvent.append(runId, { type: "run.failed", runId, error: "工具审批超时未决" }).catch(() => {});
+        return;
+      }
+      await this.graph.resume(runId, decided.decision);
+      // 恢复后图可能完成，也可能再次挂起（另一工具待审批），循环检查
+    }
+  }
+
+  /** 轮询该 run 下首个已决策的 ToolApproval；超时返回 null */
+  private async pollToolDecision(
+    runId: string,
+    intervalMs: number,
+    timeoutMs: number,
+  ): Promise<{ decision: "approve" | "reject" } | null> {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const found = await this.prisma.toolApproval.findFirst({
+        where: { runId, status: { in: ["APPROVED", "REJECTED"] } },
+        orderBy: { decidedAt: "asc" },
+        select: { status: true },
+      });
+      if (found) return { decision: found.status === "APPROVED" ? "approve" : "reject" };
+      await new Promise((res) => setTimeout(res, intervalMs));
+    }
+    return null;
   }
 }

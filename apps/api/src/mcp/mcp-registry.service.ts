@@ -375,6 +375,40 @@ export class McpRegistryService implements OnModuleInit, OnModuleDestroy {
       u.protocol === "https:" ||
       (u.protocol === "http:" && (host === "localhost" || host === "127.0.0.1" || host === "::1"));
     if (!safe) throw new ApiException("VALIDATION_ERROR", "MCP Server URL 必须为 https 或本地 http", 400);
+    // Phase 2：出网白名单（SSRF / 数据外泄防护）——若运维配置了白名单，URL host 必须命中
+    this.assertEgressAllowed(u);
+  }
+
+  /**
+   * Phase 2 出网白名单（SSRF / 数据外泄防护）。
+   * 环境变量 `MCP_EGRESS_ALLOWLIST` 为空 → 不额外限制（沿用 https/localhost 约束）。
+   * 非空时按「显式拒绝一切未列明 host」策略：注册 URL 的 host 必须精确等于某条目，
+   * 或为其子域（条目支持 `*.example.com` 通配后缀）。命中 localhost 也需显式列入白名单。
+   * 该检查在 create/update/sync 时执行，远程客户端仅会与注册 URL 通信，故注册即唯一出网点。
+   */
+  private assertEgressAllowed(url: URL): void {
+    const raw = process.env.MCP_EGRESS_ALLOWLIST;
+    if (!raw) return;
+    const allow = raw
+      .split(/[,\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (allow.length === 0) return;
+    const host = url.hostname.toLowerCase();
+    const ok = allow.some((entry) => {
+      if (entry.startsWith("*.")) {
+        const base = entry.slice(2); // 去掉 "*."
+        return host === base || host.endsWith(`.${base}`);
+      }
+      return host === entry;
+    });
+    if (!ok) {
+      throw new ApiException(
+        "FORBIDDEN",
+        `MCP Server 出网地址 ${host} 不在白名单内（MCP_EGRESS_ALLOWLIST）`,
+        403,
+      );
+    }
   }
 
   /**

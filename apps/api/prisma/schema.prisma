@@ -47,6 +47,7 @@ model Workspace {
   billingConfigs BillingConfig[]
   approvalPolicies ApprovalPolicy[]
   notificationConfigs NotificationConfig[]
+  toolApprovals ToolApproval[]
 }
 
 model Membership {
@@ -167,6 +168,7 @@ model AgentRun {
   steps       RunStep[]
   messages    Message[]
   job         RunJob?
+  toolApprovals ToolApproval[]
 }
 
 model RunStep {
@@ -198,6 +200,31 @@ model Message {
   role        String // user/assistant/system
   content     String
   createdAt   DateTime @default(now())
+}
+
+// ============ 工具级审批（Phase 2 阻塞门控，运行期暂停等待人工决策） ============
+model ToolApproval {
+  id          String   @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+  runId       String
+  run         AgentRun  @relation(fields: [runId], references: [id])
+  // 与 tool.called / tool.result 配对的工具调用标识（运行时生成）
+  callId      String
+  // 待审批的工具名（含 MCP 强制前缀）
+  tool        String
+  // 工具入参（JSON 字符串，便于审批 UI 展示与审计）
+  argsJson    String
+  // PENDING（待决策）/ APPROVED（已通过，恢复执行）/ REJECTED（已拒绝，跳过该工具）
+  status      String   @default("PENDING")
+  decidedBy   String?
+  decidedAt   DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([runId, status])
+  @@index([workspaceId, status])
+  @@unique([runId, callId])
 }
 
 // ============ 工作空间设置（成本 / 审批 / 通知） ============

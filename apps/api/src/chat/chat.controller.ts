@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Param, Post, Query, Sse, UseGuards, MessageEvent } from "@nestjs/common";
 import { Observable } from "rxjs";
 import { ChatService } from "./chat.service";
-import { CreateRunDto } from "./chat.dto";
+import { CreateRunDto, DecideToolApprovalDto } from "./chat.dto";
 import { JwtAuthGuard } from "../common/guards/jwt-auth.guard";
 import { WorkspaceAccessGuard } from "../common/guards/workspace-access.guard";
 import { CurrentUser, AuthUser } from "../common/decorators/current-user.decorator";
@@ -24,6 +24,22 @@ export class ChatController {
   @Post(":id/reject")
   reject(@Param("id") runId: string) {
     return this.chat.decideApproval(runId, "CANCELLED");
+  }
+
+  @Get(":id/tool-approvals")
+  listToolApprovals(@Param("workspaceId") workspaceId: string, @Param("id") runId: string) {
+    return this.chat.listToolApprovals(runId, workspaceId);
+  }
+
+  @Post(":id/tool-approvals/:approvalId/decide")
+  decideToolApproval(
+    @Param("workspaceId") workspaceId: string,
+    @Param("id") runId: string,
+    @Param("approvalId") approvalId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: DecideToolApprovalDto,
+  ) {
+    return this.chat.decideToolApproval(approvalId, dto.decision, workspaceId, user.userId);
   }
 
   @Get()

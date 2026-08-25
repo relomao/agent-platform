@@ -1,11 +1,12 @@
 import { Injectable, Logger } from "@nestjs/common";
-import { StateGraph, Annotation, MemorySaver, START, END } from "@langchain/langgraph";
+import { StateGraph, Annotation, MemorySaver, START, END, interrupt, Command, type CompiledStateGraph } from "@langchain/langgraph";
 import { AgentStreamEvent, ResolvedProvider } from "@agent-platform/core";
 import { PrismaService } from "../prisma/prisma.service";
 import { AgentsService, type RuntimeAgent } from "../agents/agents.service";
 import { SettingsService } from "../settings/settings.service";
 import { RunEventService } from "./run-event.service";
 import { ProviderConfigService } from "../provider-config/provider-config.service";
+import { ApprovalService } from "../approval/approval.service";
 import {
   TOOL_DEFINITIONS,
   executeToolWithTimeout,
@@ -31,6 +32,14 @@ interface AgentUsage {
   completionTokens: number;
 }
 
+/** 工具门控决策 */
+type GateDecision = "not_required" | "approved" | "rejected" | "pending";
+interface GateResult {
+  decision: GateDecision;
+  approvalId?: string;
+  justCreated?: boolean;
+}
+
 /**
  * 基于 LangGraph 的 Agent 执行图（生产化执行核心）。
  *
@@ -38,16 +47,34 @@ interface AgentUsage {
  *   START → route ─┬─(有 Provider)→ agentLoop ─→ finalize → END
  *                  └─(无 Provider)→ mockAgent ─→ finalize → END
  *
- * 每个节点产生的 AgentStreamEvent 都通过 RunEventService 落库（append-only 事件日志），
- * 与「推送」彻底解耦；SSE 端 replay + tail 即可拿到实时流。
+ * agentLoop / mockAgent 在遇到高风险工具（如 MCP 写型 Server 工具）时，会通过
+ * LangGraph 的 `interrupt()` 挂起执行并将运行置为 WAITING_HUMAN（Phase 2 阻塞审批门控）。
+ * 人工在 API 侧决策后，Worker 轮询到结果并调用 `resume()` 用 `Command({resume})` 恢复图，
+ * 从挂起点继续（已缓存本轮 toolCalls，避免重复调用 LLM）。
  *
  * 复用 ./tools 的 executeTool / TOOL_DEFINITIONS；本地路由、LLM 流式、mock 逻辑迁移自原 RunnerService。
  * 本文件整合了第 3 批里程碑能力：#19 工具超时/重试、#20 失败行动卡、#21 工具审批、#22 参数校验、
- * #23 历史压缩、#24 跨厂商 provider 归一、#25 成本按 agent 归因、#31 多工具真并发。
+ * #23 历史压缩、#24 跨厂商 provider 归一、#25 成本按 agent 归因、#31 多工具真并发，
+ * 以及 Phase 2 的工具级阻塞审批门控（interrupt / resume）。
  */
 @Injectable()
 export class AgentGraphService {
   private readonly logger = new Logger(AgentGraphService.name);
+  /** 跨 execute / resume 共享的 checkpoint：interrupt 的挂起状态存于此，恢复时从中读取 */
+  private readonly checkpointer = new MemorySaver();
+  /** 图结构恒定，编译一次复用（thread_id 在 checkpointer 中区分不同 run 的状态） */
+  private readonly compiledGraph: ReturnType<AgentGraphService["buildGraph"]>;
+
+  /**
+   * 工具审批挂起期间，缓存「执行前」的实时缓冲与工具调用，供恢复时还原。
+   * LangGraph 的 interrupt 会回滚本节点写入的 state（currentToolCalls/msgs 等），
+   * 故需借助此进程内缓存跨中断保留，避免恢复时重复调用 LLM 与 callId 漂移导致重复审批。
+   * 仅在 Worker 进程生命周期内有效（同一进程负责 execute 与 resume 轮询），符合本架构。
+   */
+  private readonly gateStash = new Map<
+    string,
+    { msgs: any[]; toolCalls: NormalizedToolCall[]; round: number; mockDone: string[] }
+  >();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -55,7 +82,10 @@ export class AgentGraphService {
     private readonly settings: SettingsService,
     private readonly runEvent: RunEventService,
     private readonly provider: ProviderConfigService,
-  ) {}
+    private readonly approval: ApprovalService,
+  ) {
+    this.compiledGraph = this.buildGraph();
+  }
 
   // ---------- 事件落库（执行 → 推送 解耦枢纽） ----------
   private async emit(runId: string, event: AgentStreamEvent): Promise<void> {
@@ -71,6 +101,14 @@ export class AgentGraphService {
     history: Annotation<Array<{ role: "user" | "assistant"; content: string }>>(),
     resolved: Annotation<ResolvedProvider>(),
     messages: Annotation<Array<{ role: string; content: any }>>(),
+    /** 实时对话缓冲（含工具结果与 assistant tool_calls），挂起/恢复时作为唯一真相源 */
+    msgs: Annotation<Array<{ role: string; content: any }>>(),
+    /** 本轮 LLM 产出的工具调用；挂起前缓存，恢复时免重新调用 LLM */
+    currentToolCalls: Annotation<NormalizedToolCall[] | null>(),
+    /** 当前工具轮次序号（恢复时从该轮继续，避免重跑已完成轮次） */
+    round: Annotation<number>(),
+    /** 仅 mock 演示路径使用：已执行完成的步骤名，恢复时跳过避免重复 */
+    mockDone: Annotation<string[]>(),
     agentId: Annotation<string>(),
     agentName: Annotation<string>(),
     tools: Annotation<string[]>(),
@@ -186,7 +224,7 @@ export class AgentGraphService {
         runId,
         error: `输入内容已接近单次运行 token 上限（${budget.cap}），已停止以避免过度消耗。`,
       });
-      return { agentId: agent.id, agentName: agent.name, tools: agent.tools, resolved, budget, baseEstimate, usageByAgent, messages, failed: false, useMock: false, limited: true, done: true };
+      return { agentId: agent.id, agentName: agent.name, tools: agent.tools, resolved, budget, baseEstimate, usageByAgent, messages, msgs: messages, currentToolCalls: null, round: 0, mockDone: [], failed: false, useMock: false, limited: true, done: true };
     }
 
     const useMock = !(resolved.baseUrl && resolved.apiKey);
@@ -199,6 +237,10 @@ export class AgentGraphService {
       baseEstimate,
       usageByAgent,
       messages,
+      msgs: messages,
+      currentToolCalls: null,
+      round: 0,
+      mockDone: [],
       failed: false,
       useMock,
       limited: false,
@@ -208,71 +250,137 @@ export class AgentGraphService {
 
   // ---------- 节点：真实 LLM 多轮工具循环 ----------
   private async agentLoopNode(state: any): Promise<any> {
-    const { runId, userMessage, resolved, agentId, agentName, tools, budget, messages, baseEstimate } = state;
+    const { runId, workspaceId, resolved, agentId, agentName, tools, budget } = state;
     const usageByAgent: Record<string, AgentUsage> = state.usageByAgent || {};
-    const agentCfg = (await this.agents.getActiveAgents(state.workspaceId)).find((a) => a.id === agentId)!;
-    const agentTools = await resolveAgentTools(state.workspaceId, tools);
+    const agentCfg = (await this.agents.getActiveAgents(workspaceId)).find((a) => a.id === agentId)!;
+    const agentTools = await resolveAgentTools(workspaceId, tools);
     const adapter = createChatAdapter(resolved); // #24 跨厂商归一
     const model = agentCfg.model || resolved.model || "gpt-4o";
     const temperature = typeof agentCfg.temperature === "number" ? agentCfg.temperature : 0.3;
 
-    let msgs = messages as any[];
-    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    // 恢复挂起轮次：优先用中断前缓存的 msgs/toolCalls（interrupt 会回滚节点 state），
+    // 保证恢复时 callId 与工具调用一致，避免重复调用 LLM 与重复审批。
+    const stash = this.gateStash.get(runId);
+    let msgs: any[] = stash ? stash.msgs : state.msgs && state.msgs.length ? state.msgs : state.messages;
+    // 恢复挂起轮次时缓存的 toolCalls；本轮执行完后置空，下一轮重新调用 LLM（避免复用旧缓存）
+    let cached: NormalizedToolCall[] | null = stash
+      ? stash.toolCalls
+      : state.currentToolCalls && state.currentToolCalls.length
+        ? state.currentToolCalls
+        : null;
+
+    for (let round = state.round ?? 0; round < MAX_TOOL_ROUNDS; round++) {
       let content = "";
       let toolCalls: NormalizedToolCall[] = [];
+      const resumingRound = !!cached;
       try {
-        const r = await adapter.stream(msgs, agentTools, {
-          model,
-          temperature,
-          onContentDelta: (chunk) => {
-            content += chunk;
-            this.emit(runId, { type: "agent.message", runId, agent: agentName, content: chunk }).catch(() => {});
-          },
-        });
-        content = r.content;
-        toolCalls = r.toolCalls;
+        if (cached) {
+          // 恢复挂起轮次：复用缓存的 toolCalls，不重新调用 LLM
+          toolCalls = cached;
+        } else {
+          const r = await adapter.stream(msgs, agentTools, {
+            model,
+            temperature,
+            onContentDelta: (chunk) => {
+              content += chunk;
+              this.emit(runId, { type: "agent.message", runId, agent: agentName, content: chunk }).catch(() => {});
+            },
+          });
+          content = r.content;
+          toolCalls = r.toolCalls;
+        }
       } catch (e: any) {
         // LLM 调用失败（超时 / 接口错误）：失败行动卡 + 终态
         await this.failRun(runId, String(e?.message ?? e), {
           suggestions: ["模型调用失败，可重试运行、或降级到更稳定的模型、或转人工接管"],
           actions: ["retry", "degrade_model", "handoff_human"],
         });
-        return { messages: msgs, budget, usageByAgent, answer: "", limited: false, failed: true, done: true };
+        return { messages: msgs, msgs, currentToolCalls: null, round: round + 1, answer: "", limited: false, failed: true, done: true };
       }
 
       if (toolCalls.length > 0) {
-        msgs = [
-          ...msgs,
-          {
-            role: "assistant",
-            content: content || null,
-            tool_calls: toolCalls.map((tc) => ({
-              id: tc.id,
-              type: "function",
-              function: { name: tc.function.name, arguments: tc.function.arguments },
-            })),
-          },
-        ];
+        // 首轮产生 tool_calls（非恢复）：把 assistant 消息追加进缓冲
+        if (!resumingRound) {
+          msgs = [
+            ...msgs,
+            {
+              role: "assistant",
+              content: content || null,
+              tool_calls: toolCalls.map((tc) => ({
+                id: tc.id,
+                type: "function",
+                function: { name: tc.function.name, arguments: tc.function.arguments },
+              })),
+            },
+          ];
+        }
 
-        // #31 多工具真并发：带并发上限的池，每个工具独立 emit tool.called/tool.result（成对 + 计时）
+        // Phase 2 阻塞审批门控：预计算全部工具的决策
+        const gates: GateResult[] = await Promise.all(
+          toolCalls.map((tc) =>
+            this.resolveGate(runId, tc.id, tc.function.name, parseToolArgs(tc.function.arguments), workspaceId),
+          ),
+        );
+        const pendingIdx = gates.map((g, i) => (g.decision === "pending" ? i : -1)).filter((i) => i >= 0);
+        if (pendingIdx.length > 0) {
+          // 仅首次创建的审批条目发事件（恢复时已有记录，避免重复推送）
+          for (const i of pendingIdx) {
+            const g = gates[i];
+            const tc = toolCalls[i];
+            const args = parseToolArgs(tc.function.arguments);
+            if (g.justCreated) {
+              await this.emit(runId, {
+                type: "tool.approval_required",
+                runId,
+                tool: tc.function.name,
+                reason: "高风险工具（写操作）需人工审批",
+                approvers: ["admin", "owner"],
+                actionSummary: `将执行工具 ${tc.function.name}，参数：${JSON.stringify(args).slice(0, 200)}`,
+                policy: "高风险工具",
+                approvalId: g.approvalId,
+              });
+            }
+          }
+          // 中断前缓存本轮状态，供恢复时还原（见 gateStash 说明）
+          this.gateStash.set(runId, { msgs, toolCalls, round: round ?? state.round ?? 0, mockDone: state.mockDone || [] });
+          await this.prisma.agentRun
+            .update({ where: { id: runId }, data: { status: "WAITING_HUMAN" } })
+            .catch(() => {});
+          await this.emit(runId, { type: "run.pause", runId, reason: "高风险工具待人工审批" });
+          // 挂起本轮：interrupt 在首次调用时挂起并回滚节点 state；恢复时本节点从头重跑，
+          // 但 gateStash 中的 msgs/toolCalls 会被还原，门控将读到已决策结果（approved/rejected）后继续执行。
+          interrupt({ runId, reason: "tool-approval" });
+          // 注意：interrupt() 在首次调用不会返回（挂起），故此处无需 return；
+          // 恢复时本节点重跑，pendingIdx 已为 0，自然落入「无 pending 执行」分支，工具被真实执行或标记 rejected。
+        }
+
+        // 无 pending：执行全部工具（rejected 直接标失败，approved/not_required 真实执行）
+        // 进入真实执行，清除挂起缓存（避免内存泄漏与误命中）
+        this.gateStash.delete(runId);
         let anyToolFailed = false;
-        await this.runPool(toolCalls, TOOL_CONCURRENCY, async (tc) => {
+        await this.runPool(toolCalls, TOOL_CONCURRENCY, async (tc: NormalizedToolCall) => {
           const callId = tc.id;
           const startedAt = Date.now();
           const args = parseToolArgs(tc.function.arguments);
           const toolName = tc.function.name;
+          const gate = gates[toolCalls.indexOf(tc)];
 
-          // #21 高风险工具审批（best-effort：发出审批事件并继续，真正阻塞门控需共享审批存储，见汇报）
-          if (await isHighRiskTool(toolName, state.workspaceId)) {
+          if (gate.decision === "rejected") {
             await this.emit(runId, {
-              type: "tool.approval_required",
+              type: "tool.failed",
               runId,
               tool: toolName,
-              reason: "高风险工具（写操作）需人工审批",
-              approvers: ["admin", "owner"],
-              actionSummary: `将执行工具 ${toolName}，参数：${JSON.stringify(args).slice(0, 200)}`,
-              policy: "高风险工具",
+              error: "工具已被人工拒绝",
+              kind: "rejected",
+              retriable: false,
+              reason: "rejected",
+              callId,
+              startedAt,
+              finishedAt: Date.now(),
             });
+            msgs.push({ role: "tool", tool_call_id: callId, content: JSON.stringify({ error: "工具已被人工拒绝" }) });
+            anyToolFailed = true;
+            return;
           }
 
           await this.emit(runId, { type: "tool.called", runId, tool: toolName, args, callId, startedAt });
@@ -306,7 +414,7 @@ export class AgentGraphService {
           // #19 工具超时 + 单次自动重试
           const outcome: ToolExecOutcome = await executeToolWithTimeout(toolName, args, {
             timeoutMs: TOOL_TIMEOUT_MS,
-            workspaceId: state.workspaceId,
+            workspaceId,
           });
           const finishedAt = Date.now();
           const outErr = (outcome.result as any)?.error;
@@ -353,28 +461,33 @@ export class AgentGraphService {
             runId,
             error: `本次运行已触发单次 token 上限（cap=${budget.cap}），已停止。`,
           });
-          return { messages: msgs, budget, usageByAgent, answer: msg, limited: true, done: true };
+          return { messages: msgs, msgs, currentToolCalls: null, round: round + 1, answer: msg, limited: true, done: true };
         }
+        // 本轮完成：清缓存，进入下一轮（不 return，继续 for 循环）
+        cached = null;
         continue;
       }
 
       const answer = content || "(模型未返回内容)";
       budget.used += this.estimateTokens(content || "");
       this.addUsage(agentName, this.estimateTokens(content || ""), usageByAgent, budget);
-      return { messages: msgs, budget, usageByAgent, answer, limited: false, done: true };
+      return { messages: msgs, msgs, currentToolCalls: null, round: round + 1, answer, limited: false, done: true };
     }
 
     const fallback = "（已达到最大工具调用轮数，停止以避免死循环）";
     await this.emit(runId, { type: "agent.message", runId, agent: agentName, content: fallback });
     budget.used += this.estimateTokens(fallback);
     this.addUsage(agentName, this.estimateTokens(fallback), usageByAgent, budget);
-    return { messages: msgs, budget, usageByAgent, answer: fallback, limited: false, done: true };
+    return { messages: msgs, msgs, currentToolCalls: null, round: MAX_TOOL_ROUNDS, answer: fallback, limited: false, done: true };
   }
 
   // ---------- 节点：无密钥时的 mock 演示 ----------
   private async mockAgentNode(state: any): Promise<any> {
-    const { runId, userMessage, agentName, tools, budget } = state;
+    const { runId, userMessage, agentName, tools, budget, workspaceId } = state;
     const usageByAgent: Record<string, AgentUsage> = state.usageByAgent || {};
+    // 恢复挂起轮次：还原中断前的 mockDone，避免已执行步骤在恢复时重复执行
+    const stash = this.gateStash.get(runId);
+    const mockDone: string[] = stash ? stash.mockDone : state.mockDone || [];
     const plan: Array<{ name: string; args: Record<string, unknown> }> = [];
     if (/时间|几点|日期|date|time|now|今天|现在/i.test(userMessage)) plan.push({ name: "get_current_time", args: {} });
     const exprMatch = userMessage.match(/[\d\s.+\-*/()]{3,}/);
@@ -390,23 +503,53 @@ export class AgentGraphService {
     const results: Record<string, any> = {};
     let anyToolFailed = false;
     for (const step of steps) {
-      const callId = `call_${step.name}_${Math.random().toString(36).slice(2, 8)}`;
-      const startedAt = Date.now();
-      if (await isHighRiskTool(step.name, state.workspaceId)) {
+      if (mockDone.includes(step.name)) continue; // 恢复后跳过已执行步骤，避免重复
+      const callId = `mock_${step.name}`; // 稳定 callId，便于审批记录去重
+      const gate = await this.resolveGate(runId, callId, step.name, step.args, workspaceId);
+      if (gate.decision === "pending") {
+        if (gate.justCreated) {
+          await this.emit(runId, {
+            type: "tool.approval_required",
+            runId,
+            tool: step.name,
+            reason: "高风险工具（写操作）需人工审批",
+            approvers: ["admin", "owner"],
+            actionSummary: `将执行工具 ${step.name}`,
+            policy: "高风险工具",
+            approvalId: gate.approvalId,
+          });
+        }
+        // 中断前缓存 mockDone，供恢复时还原
+        this.gateStash.set(runId, { msgs: state.msgs, toolCalls: [], round: state.round ?? 0, mockDone });
+        await this.prisma.agentRun
+          .update({ where: { id: runId }, data: { status: "WAITING_HUMAN" } })
+          .catch(() => {});
+        await this.emit(runId, { type: "run.pause", runId, reason: "高风险工具待人工审批" });
+        // 挂起；恢复时本节点重跑，gate 已是 decided，自然落入 reject/execute 分支
+        interrupt({ runId, reason: "tool-approval" });
+      }
+      if (gate.decision === "rejected") {
         await this.emit(runId, {
-          type: "tool.approval_required",
+          type: "tool.failed",
           runId,
           tool: step.name,
-          reason: "高风险工具（写操作）需人工审批",
-          approvers: ["admin", "owner"],
-          actionSummary: `将执行工具 ${step.name}`,
-          policy: "高风险工具",
+          error: "工具已被人工拒绝",
+          kind: "rejected",
+          retriable: false,
+          reason: "rejected",
+          callId,
+          startedAt: Date.now(),
+          finishedAt: Date.now(),
         });
+        results[step.name] = { error: "工具已被人工拒绝" };
+        mockDone.push(step.name);
+        anyToolFailed = true;
+        continue;
       }
-      await this.emit(runId, { type: "tool.called", runId, tool: step.name, args: step.args, callId, startedAt });
+      await this.emit(runId, { type: "tool.called", runId, tool: step.name, args: step.args, callId, startedAt: Date.now() });
       const outcome = await executeToolWithTimeout(step.name, step.args, {
         timeoutMs: TOOL_TIMEOUT_MS,
-        workspaceId: state.workspaceId,
+        workspaceId,
       });
       const finishedAt = Date.now();
       const outErr = (outcome.result as any)?.error;
@@ -421,10 +564,11 @@ export class AgentGraphService {
           retriable: true,
           reason: "mock 工具执行失败",
           callId,
-          startedAt,
+          startedAt: Date.now(),
           finishedAt,
         });
         results[step.name] = { error: errMsg };
+        mockDone.push(step.name);
         anyToolFailed = true;
       } else {
         await this.emit(runId, { type: "tool.result", runId, tool: step.name, result: outcome.result, callId, finishedAt });
@@ -434,6 +578,7 @@ export class AgentGraphService {
       await this.persistStep(runId, step.name, step.args, outcome.result, agentName);
       budget.used += this.estimateTokens(JSON.stringify(outcome.result));
       this.addUsage(agentName, this.estimateTokens(JSON.stringify(outcome.result)), usageByAgent, budget);
+      mockDone.push(step.name);
     }
 
     if (anyToolFailed) {
@@ -450,7 +595,7 @@ export class AgentGraphService {
         runId,
         error: `本次运行已触发单次 token 上限（cap=${budget.cap}），已停止。`,
       });
-      return { budget, usageByAgent, answer: `（已达到单次运行 token 上限 ${budget.cap}，已停止）`, limited: true, done: true };
+      return { msgs: state.msgs, currentToolCalls: null, round: state.round ?? 0, mockDone, answer: `（已达到单次运行 token 上限 ${budget.cap}，已停止）`, limited: true, done: true };
     }
 
     let answer: string;
@@ -478,7 +623,8 @@ export class AgentGraphService {
     await this.streamText(runId, agentName, answer);
     budget.used += this.estimateTokens(answer);
     this.addUsage(agentName, this.estimateTokens(answer), usageByAgent, budget);
-    return { budget, usageByAgent, answer, limited: false, done: true };
+    this.gateStash.delete(runId);
+    return { msgs: state.msgs, currentToolCalls: null, round: state.round ?? 0, mockDone, answer, limited: false, done: true };
   }
 
   // ---------- 节点：收尾（落库答案 / 标记终态 / 发完成事件 + #25 用量事件） ----------
@@ -549,15 +695,17 @@ export class AgentGraphService {
         (s: any) => (s.failed || s.limited ? "finalize" : s.useMock ? "mockAgent" : "agentLoop"),
         { agentLoop: "agentLoop", mockAgent: "mockAgent", finalize: "finalize" },
       )
+      // agentLoop / mockAgent 正常结束均进入 finalize；若中途遇高风险工具则 interrupt 挂起，
+      // 由 Worker 轮询决策后 resume 恢复（恢复后从 finalize 收尾）。无需 paused 条件边。
       .addEdge("agentLoop", "finalize")
       .addEdge("mockAgent", "finalize")
       .addEdge("finalize", END);
-    return wf.compile({ checkpointer: new MemorySaver() });
+    return wf.compile({ checkpointer: this.checkpointer });
   }
 
   /**
    * 执行一个运行（由 Worker 调用）；threadId=runId 使 checkpoint 按运行隔离。
-   * 注意：Provider 配置不再由调用方预解析传入，而是在 route 节点确定专家后按其绑定的配置集解析。
+   * 若遇高风险工具，图会在 interrupt 处挂起并返回，运行置为 WAITING_HUMAN，由 Worker 轮询决策后 resume。
    */
   async execute(input: {
     runId: string;
@@ -566,7 +714,6 @@ export class AgentGraphService {
     userMessage: string;
     history: Array<{ role: "user" | "assistant"; content: string }>;
   }): Promise<void> {
-    const graph = this.buildGraph();
     const initialState = {
       runId: input.runId,
       workspaceId: input.workspaceId,
@@ -575,20 +722,57 @@ export class AgentGraphService {
       history: input.history,
       resolved: {} as ResolvedProvider,
       messages: [],
-      agentId: "",
-      agentName: "",
+      msgs: [],
+      currentToolCalls: null,
+      round: 0,
+      mockDone: [],
       tools: [],
       budget: { cap: 0, used: 0 },
       baseEstimate: 0,
       usageByAgent: {},
       answer: "",
       limited: false,
+      failed: false,
+      useMock: false,
       done: false,
     };
-    await graph.invoke(initialState as any, { configurable: { thread_id: input.runId } });
+    await this.compiledGraph.invoke(initialState as any, { configurable: { thread_id: input.runId } });
   }
 
-  // ===================== 复用自原 RunnerService 的工具方法 =====================
+  /**
+   * 恢复一个因审批挂起的运行（由 Worker 在轮询到人工决策后调用）。
+   * 通过 LangGraph 的 `Command({resume})` 从 interrupt 挂起点继续；本轮 toolCalls 已缓存，
+   * 无需重新调用 LLM。decision 仅作为恢复信号，工具最终是否执行以 ToolApproval 记录的决策为准。
+   */
+  async resume(runId: string, decision: "approve" | "reject"): Promise<void> {
+    await this.compiledGraph.invoke(new Command({ resume: decision }), { configurable: { thread_id: runId } });
+  }
+
+  // ---------- Phase 2 工具级审批门控决策 ----------
+  /** 计算某工具调用的审批状态：先判高风险（isHighRiskTool），再查/建 ToolApproval 记录 */
+  private async resolveGate(
+    runId: string,
+    callId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    workspaceId: string,
+  ): Promise<GateResult> {
+    const highRisk = await isHighRiskTool(toolName, workspaceId);
+    if (!highRisk) return { decision: "not_required" };
+    const existing = await this.approval.findByRunCall(runId, callId);
+    if (existing?.status === "APPROVED") return { decision: "approved", approvalId: existing.id };
+    if (existing?.status === "REJECTED") return { decision: "rejected", approvalId: existing.id };
+    const created = await this.approval.ensurePending({
+      runId,
+      workspaceId,
+      callId,
+      tool: toolName,
+      args,
+    });
+    return { decision: "pending", approvalId: created.id, justCreated: created.justCreated };
+  }
+
+  // ---------- 失败并受限（达到 token 上限） ----------
   private async failLimited(runId: string, budget: { cap: number; used: number }, agentName = "Assistant") {
     await this.prisma.agentRun
       .update({

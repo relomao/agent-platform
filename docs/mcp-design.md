@@ -234,14 +234,14 @@ MCP 本质是「让 LLM 触发**对外网络请求**」，必须 day-1 设计，
 | **workspace 隔离** | `McpServer.workspaceId` 强制；worker 只解析**当前 run 所属 workspace** 的 Server | 同 `ProviderConfig`/`Agent` 隔离范式 |
 | **命名空间（防错工具）** | **强制前缀**：工具名 = `sanitize(prefix)\_\_<tool>`；sync 时唯一校验，冲突则降级该 Server，杜绝「同名工具被 LLM 误选 / 运行时静默错执行」 | 解析在 workspace 维度，`index.get(name)` 一一对应 |
 | **密钥 Vault** | `secretsEnc`/`headersEnc` AES-256-GCM 存密文（复用 `@agent-platform/core` 的 `encryptSecret`/`decryptSecret`/`maskSecret`）；运行时解密仅留内存；API 响应一律掩码 | 对齐 `ProviderConfig.apiKeyEnc` |
-| **出网收敛** | `url` 仅允许 `https://` 或 `http://localhost`；执行 `tools/call` 的 host **必须等于注册 URL 的 host**，禁止工具返回值里的任意 URL | 阻断「提示注入→请求转发」 |
+| **出网收敛** | `url` 仅允许 `https://`/`http://localhost`；Phase 2 新增 `MCP_EGRESS_ALLOWLIST` 环境变量：**空=不额外限制**；**非空=显式拒绝一切未列明 host**（精确匹配 + `*.domain` 通配子域），注册 URL 即唯一出网点，仅在 create/update/sync 校验 | 阻断「提示注入→请求转发」/ SSRF |
 | **transport 兼容** | 同时支持 Streamable HTTP 与 SSE 两种 transport（按 `McpServer.transport` 选择） | 纯客户端 `fetch`/SSE，无进程管理 |
-| **工具级审批** | `readOnlyHint=false` 的 Server 全部工具 → `isHighRiskTool` 命中 → 发 `tool.approval_required` 事件（**保持 best-effort，不阻断**；阻塞门控留 Phase 2） | 复用 `ApprovalPolicy` + 现有事件 |
+| **工具级审批** | `readOnlyHint=false` 的 Server 工具 / HTTP 非 GET → `isHighRiskTool` 命中 → 落 `ToolApproval(PENDING)` 并 `interrupt()` **挂起运行**（状态 `WAITING_HUMAN`）；人工 `decide` 后 Worker 轮询 `resume()` 从挂起点继续（通过=真实执行 / 拒绝=标 `tool.failed(kind:rejected)`） | LangGraph `interrupt`/`Command` + `ApprovalService` |
 | **入参校验** | `validateToolArgs(toolDef.parameters, args)` 直接吃 MCP `inputSchema` | 复用 #22 |
 | **超时/重试** | `TOOL_DEFAULT_TIMEOUT_MS` / `TOOL_MAX_RETRIES` 直接套用 | 复用 #19 |
 | **审计** | `tool.called`/`tool.result`/`tool.failed` 天然覆盖 | 复用现有 RunEvent |
 
-> **Phase 0 不做**：stdio 本地进程、阻塞式审批门控、跨 Server 工具组合编排、把自身暴露为 MCP Server —— 均归入后续 Phase。
+> **Phase 0 不做（已交付项更新）**：stdio 本地进程（**Phase 1 已交付**）、阻塞式审批门控（**Phase 2 已交付**：`interrupt`/`resume` 工具级挂起）、跨 Server 工具组合编排、把自身暴露为 MCP Server（**Phase 3 待办**）—— 详见各 Phase 实施记录。
 
 ---
 
@@ -288,7 +288,7 @@ MCP 本质是「让 LLM 触发**对外网络请求**」，必须 day-1 设计，
 > 三项开放问题已于评审中确认，方案如下；仅 stdio 仍属 Phase 1 范围。
 
 - **命名冲突（已定：强制前缀）**：前缀默认取 `sanitize(McpServer.name)`，始终施加，不允许空前缀逃逸；sync 时唯一校验，冲突降级该 Server。详见 §5.3。
-- **阻塞审批（已定：best-effort）**：Phase 0 保持 `tool.approval_required` 事件（不阻断），与现有原生写工具一致；真正「等审批再执行」的阻塞门控列入 Phase 2。
+- **阻塞审批（Phase 2 已交付）**：从 Phase 0 的 best-effort 事件升级为**真正阻断**——高风险工具调用前落 `ToolApproval(PENDING)` 并 `interrupt()` 挂起运行，等待人工决策后 `resume()` 从挂起点续跑。详见 §14。
 - **传输选择（已定：同时兼容）**：Phase 0 同时支持 Streamable HTTP 与 SSE，按 `McpServer.transport` 选择实现路径。详见 §5.2。
 - **stdio（Phase 1 已交付）**：本地子进程 MCP Server。生命周期采用「首次使用 spawn、常驻复用、变更/下线/进程关闭释放」；`spawn(command, args, {shell:false})` 防止命令注入；默认关闭，须 `MCP_STDIO_ENABLED=true` 显式启用（等同 RCE 风险的 day-1 兜底）。空闲回收作为后续优化项。
 
@@ -336,4 +336,38 @@ MCP 本质是「让 LLM 触发**对外网络请求**」，必须 day-1 设计，
 
 ---
 
-> 评审结论（2026-08-25）：命名冲突=强制前缀；传输=同时兼容 SSE；审批=best-effort 事件（门控留 Phase 2）。方案已定稿，Phase 0 + Phase 1 均已实现并通过验证；Phase 2（阻塞审批/出网白名单）、Phase 3（暴露自身为 MCP Server）待后续推进。
+## 14. Phase 2 实施记录（阻塞审批门控 + 出网白名单，2026-08-25）
+
+### 14.1 新增/改动清单
+
+- **Prisma**：新增 `ToolApproval` 模型（`runId_callId` 唯一约束、`workspaceId`/`status` 索引）；迁移 `20260825130000_add_tool_approval`。`Workspace`/`AgentRun` 各增 `toolApprovals` 反向关系。
+- **新增 `approval/approval.service.ts` + `approval.module.ts`**：`ApprovalService`——`ensurePending`（按 `runId_callId` 幂等，返回 `justCreated` 供「仅首次发事件」判断）、`decide`、`findByRunCall`、`listByRun`、`findDecidedByRun`，为阻塞门控提供存储与决策中枢。
+- **`mcp-registry.service.ts`**：`assertSafeUrl` 末尾新增 `assertEgressAllowed`（读 `MCP_EGRESS_ALLOWLIST`：空=放行；非空=拒绝未列明 host，支持精确 + `*.domain` 通配；命中 localhost 也须列明），仅在 create/update/sync 校验注册 URL（注册 URL 即唯一出网点）。
+- **`worker/agent-graph.service.ts`（核心重写）**：
+  - 单例编译图 + 共享 `MemorySaver`（thread_id=runId 隔离）；结构 `route → agentLoop/mockAgent → finalize`。
+  - `agentLoopNode`/`mockAgentNode`：高风险工具先经 `resolveGate` 计算决策；`pending` 则 `ApprovalService.ensurePending` 落 PENDING + 发 `tool.approval_required`(带 `approvalId`) + run 置 `WAITING_HUMAN` + `interrupt()` 挂起；恢复后从 `gateStash`（进程内缓存，跨 interrupt 保留 msgs/toolCalls/callId，避免重复 LLM 与 callId 漂移导致重复审批）还原，门控读到 `APPROVED`/`REJECTED` 后执行或标 `rejected`。
+  - 新增 `resume(runId, decision)`：`compiledGraph.invoke(new Command({resume: decision}), {configurable:{thread_id}})`。
+  - `resolveGate`：`isHighRiskTool` → 命中查 `ToolApproval` 已决策返回 approved/rejected，否则 `ensurePending` 返回 pending。
+- **`worker/worker.service.ts`**：`process()` 在 `graph.execute` 后 `await waitForApprovalAndResume(runId)`；自身轮询 `ToolApproval` 已决策项并 `graph.resume`，超时（15min）标记 FAILED 并发 `run.failed`。
+- **`packages/core`**：`events.ts` 的 `tool.approval_required` 增可选 `approvalId`；`tool.failed` 的 `kind` 并集增 `"rejected"`。
+- **`chat/`**：`chat.service.ts` 增 `listToolApprovals`/`decideToolApproval`（**仅更新 `ToolApproval` 记录**，不提前置 `RUNNING`，避免与 Worker 恢复循环冲突）；`chat.dto.ts` 增 `DecideToolApprovalDto`；`chat.controller.ts` 增 `GET :id/tool-approvals` 与 `POST :id/tool-approvals/:approvalId/decide`；`chat.module.ts` 导入 `ApprovalModule`。
+- **测试**：`approval.service.test.ts`（幂等 / decide / findByRunCall / findDecidedByRun / listByRun）；`agent-graph.service.test.ts`（高风险工具 interrupt→approve 后真实执行并 COMPLETED / reject 标 rejected 并 COMPLETED / 非高风险不挂起）；`mcp-registry.service.test.ts` 增出网白名单用例。
+
+### 14.2 验收（Phase 2 Done）
+
+- [x] 高风险 MCP 写工具 / HTTP 非 GET 在真实 run 中**挂起**（run 状态 `WAITING_HUMAN`，前端收到 `tool.approval_required` 带 `approvalId`）。
+- [x] 人工 `decide(approve)` 后 Worker `resume` 从挂起点继续并**真实执行**该工具（不重复调用 LLM、不重复审批）。
+- [x] 人工 `decide(reject)` 后该工具标 `tool.failed(kind:rejected)`，run 仍可继续/完成。
+- [x] 非高风险工具不触发审批，直接执行。
+- [x] `MCP_EGRESS_ALLOWLIST` 非空时拒绝未列明 host 注册（403），精确/子域放行，空名单不限制。
+- [x] 全量测试 52 绿（含 Phase 2 用例）、`nest build` 与 `vite build` 通过。
+
+### 14.3 残留简化项
+
+- `gateStash` 为**进程内**缓存：仅适用于「同一 Worker 进程负责 execute 与 resume 轮询」的当前架构；若未来拆分审批决策到独立服务/跨进程，需改为持久化存储（DB 列或 Redis）。
+- 审批为「整轮工具调用」粒度挂起（一轮内任一高风险工具待审即整轮等待），未做「单工具粒度逐步恢复」；如需更细粒度可后续迭代。
+- `MCP_EGRESS_ALLOWLIST` 仅校验注册 URL，未对工具运行时 `tools/call` 的 host 二次校验（当前所有出网收敛到注册 URL 的 host，已满足收敛要求）。
+
+---
+
+> 评审结论（2026-08-25 更新）：命名冲突=强制前缀；传输=同时兼容 SSE；审批=best-effort（已升级为 Phase 2 阻塞门控）。Phase 0 + Phase 1 + Phase 2 均已实现并通过验证；Phase 3（暴露自身为 MCP Server）待后续推进。

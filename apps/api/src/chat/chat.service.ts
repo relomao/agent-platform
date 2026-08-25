@@ -7,6 +7,7 @@ import { SettingsService } from "../settings/settings.service";
 import { NotifierService } from "../settings/notifier.service";
 import { CreateRunDto } from "./chat.dto";
 import { shouldRequireApproval } from "./approval";
+import { ApprovalService, type ToolApprovalDecision } from "../approval/approval.service";
 import { ApiException } from "@agent-platform/core";
 import { JobQueueService } from "../worker/job-queue.service";
 import { RunEventService } from "../worker/run-event.service";
@@ -25,6 +26,7 @@ export class ChatService {
     private readonly notifier: NotifierService,
     private readonly jobs: JobQueueService,
     private readonly runEvent: RunEventService,
+    private readonly approval: ApprovalService,
   ) {}
 
   async createRun(workspaceId: string, userId: string, dto: CreateRunDto) {
@@ -87,6 +89,33 @@ export class ChatService {
       await this.jobs.enqueue(runId, run.workspaceId);
     }
     return { ok: true, status };
+  }
+
+  /** Phase 2：列出某 run 的全部工具级审批（供前端审批面板） */
+  async listToolApprovals(runId: string, workspaceId: string) {
+    const run = await this.prisma.agentRun.findUnique({ where: { id: runId }, select: { workspaceId: true } });
+    if (!run || run.workspaceId !== workspaceId) throw new ApiException("NOT_FOUND", "Run 不存在", 404);
+    return this.approval.listByRun(runId);
+  }
+
+  /**
+   * Phase 2：决策单条工具级审批（approve/reject）。
+   * 注意：仅更新 ToolApproval 记录，不改动 run 状态——run 仍处 WAITING_HUMAN，
+   * 由 Worker 轮询到决策后调用 graph.resume 恢复执行（若在 API 侧提前置 RUNNING 会打断 Worker 的恢复循环）。
+   */
+  async decideToolApproval(
+    approvalId: string,
+    decision: ToolApprovalDecision,
+    workspaceId: string,
+    userId: string,
+  ) {
+    const rec = await this.prisma.toolApproval.findUnique({
+      where: { id: approvalId },
+      include: { run: true },
+    });
+    if (!rec || rec.run.workspaceId !== workspaceId) throw new ApiException("NOT_FOUND", "审批记录不存在", 404);
+    if (rec.status !== "PENDING") throw new ApiException("CONFLICT", "该工具审批已决策或不在待审批状态", 409);
+    return this.approval.decide(approvalId, decision, userId);
   }
 
   /** 按会话恢复多轮上下文：返回该会话的全部消息（按时间升序，仅 user/assistant） */

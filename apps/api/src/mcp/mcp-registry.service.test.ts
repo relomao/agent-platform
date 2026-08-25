@@ -112,4 +112,37 @@ describe("McpRegistryService", () => {
     if (prev === undefined) delete process.env.MCP_STDIO_ENABLED;
     else process.env.MCP_STDIO_ENABLED = prev;
   });
+
+  it("出网白名单（Phase 2）：未列明 host 拒绝 403，白名单子域放行", async () => {
+    const prev = process.env.MCP_EGRESS_ALLOWLIST;
+    process.env.MCP_EGRESS_ALLOWLIST = "api.trusted.com, *.intra.net";
+    const prisma = makePrisma([]);
+    prisma.mcpServer.findUnique = vi.fn().mockResolvedValue(null);
+    prisma.mcpServer.create = vi.fn().mockResolvedValue({});
+    const svc = new McpRegistryService(prisma);
+
+    // 未列明 host → 拒绝
+    await expect(
+      svc.createServer("ws1", { name: "Evil", transport: "http", url: "https://evil.com/mcp" }),
+    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+
+    // 白名单精确匹配 → 放行
+    await expect(
+      svc.createServer("ws1", { name: "Ok1", transport: "http", url: "https://api.trusted.com/mcp" }),
+    ).resolves.toBeDefined();
+
+    // 白名单子域（*.intra.net） → 放行
+    await expect(
+      svc.createServer("ws1", { name: "Ok2", transport: "http", url: "https://sub.intra.net/mcp" }),
+    ).resolves.toBeDefined();
+
+    // 空白名单 → 不额外限制（https 即可）
+    delete process.env.MCP_EGRESS_ALLOWLIST;
+    await expect(
+      svc.createServer("ws1", { name: "Ok3", transport: "http", url: "https://anything.example/mcp" }),
+    ).resolves.toBeDefined();
+
+    if (prev === undefined) delete process.env.MCP_EGRESS_ALLOWLIST;
+    else process.env.MCP_EGRESS_ALLOWLIST = prev;
+  });
 });
